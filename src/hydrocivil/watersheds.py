@@ -620,8 +620,8 @@ class RiverBasin(Terrain, LandSurface):
         """
         if 'mriverlen' not in self.geoparams.index:
             text = 'Unit hydrograph models require basin flow parameters. '
-            text+= 'Run compute_params() with a valid river network first or '
-            text+= 'provide river parameters manually in geoparams attribute.'
+            text += 'Run compute_params() with a valid river network first or '
+            text += 'provide river parameters manually in geoparams attribute.'
             raise RuntimeError(text)
         uh = SUH(method, self.geoparams[self.fid])
         uh = uh.compute(**kwargs)
@@ -629,7 +629,7 @@ class RiverBasin(Terrain, LandSurface):
 
     def plot(self, show_rivers=False, show_mriver=True,
              figsize=(8, 8), cbar_kwargs={'label': 'Elevation (m)'},
-             dem_kwargs={'cmap': 'gist_earth'}, mask_kwargs={'hatches': ['XXX']}):
+             dem_kwargs={'cmap': 'gist_earth'}):
         """
         Plot a map of the basin showing the DEM, basin boundary, outlet,
         main river, river network, and optionally a mask (e.g. snow area).
@@ -644,12 +644,14 @@ class RiverBasin(Terrain, LandSurface):
                 Defaults to {'label':'Elevation (m)'}.
             dem_kwargs (dict, optional): Additional kwargs for DEM plotting.
                 Defaults to {}.
-            mask_kwargs (dict, optional): Additional kwargs for mask plotting.
-                Defaults to {'hatches':['XXX']}.
 
         Returns:
             tuple: (fig, ax, cbar) - Matplotlib figure, axis, and colorbar.
         """
+        if len(self.geoparams) == 0:
+            raise RuntimeError('Geoparams are required for plotting. '
+                               'Run compute_params() with a valid river network first or '
+                               'provide river parameters manually in geoparams attribute.')
         fig, ax = plt.subplots(figsize=figsize)
         self.basin.boundary.plot(ax=ax, edgecolor='k', zorder=2)
         ax.scatter(self.basin['outlet_x'], self.basin['outlet_y'],
@@ -666,8 +668,8 @@ class RiverBasin(Terrain, LandSurface):
             mask = self.mask_raster
             nanmask = self.dem.elevation.isnull()
             mask.where(~nanmask).where(~mask).plot.contourf(
-                ax=ax, zorder=1, colors=None, alpha=0, add_colorbar=False,
-                **mask_kwargs)
+                ax=ax, zorder=3, colors='none', alpha=0.4, add_colorbar=False,
+                hatches='XXX')
             ax.plot([], [], label='Snowy Area', color='k')
 
         if len(self.main_river) > 0 and show_mriver:
