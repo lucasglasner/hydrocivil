@@ -11,7 +11,6 @@ import warnings
 import numpy as np
 import pandas as pd
 import xarray as xr
-import scipy.signal as sg
 import geopandas as gpd
 
 from math import gamma
@@ -668,45 +667,47 @@ class LumpedUnitHydrograph():
         S_uh = pd.concat(sums, axis=1).sum(axis=1)
         return S_uh
 
-    def update_duration(self, duration: float,
-                        interp_kwargs: dict = {'kind': 'quadratic'}
+    def update_duration(self, duration: float, interp_kwargs: dict = None
                         ) -> Type['LumpedUnitHydrograph']:
         """
         This function uses the S-Curve to update the unit hydrograph
         duration and the respective parameters.
 
-        Args:
-            duration (float): New storm duration (equal to time resolution)
-            interp_kwargs (dict, optional): args passed to
-                scipy.interpolation.interp1d function. 
-                Defaults to {'kind':'quadratic'}.
-
-        Returns:
-            LumpedUnitHydrograph: Updated instance of the class with the
-                new duration.
+        The S-Curve is interpolated with a monotone cubic (PCHIP) scheme, so
+        the new unit hydrograph has no spurious oscillations or negative
+        ordinates. The result is rescaled to hold exactly 1 mm of runoff.
 
         Args:
             duration (float): New storm duration (equal to time resolution)
             interp_kwargs (dict, optional): args passed to
-                scipy.interpolation.interp1d function. 
-                Defaults to {'kind':'quadratic'}.
-
+                scipy.interpolate.PchipInterpolator. Defaults to None.
 
         Returns:
-            self: Updated Class
+            self: Updated instance of the class with the new duration.
         """
-        time, scurve = self.unithydro.index, self.scurve
-        new_time = np.arange(time[0], time[-1]+duration, duration)
-        interp_func = interp1d(time, scurve.values, fill_value='extrapolate',
-                               **interp_kwargs)
-        scurve_new = pd.Series(interp_func(new_time), index=new_time)
-        uh_new = (scurve_new-scurve_new.shift(1).fillna(0))
-        uh_new = uh_new.where(uh_new > 0).dropna()
-        uh_new.loc[uh_new.index[-1]+duration] = 0
-        uh_new.loc[0] = 0
-        uh_new = uh_new.sort_index()
+        from scipy.interpolate import PchipInterpolator
+        if duration <= 0:
+            raise ValueError('duration must be positive')
+        time, scurve = self.unithydro.index.values, self.scurve.values
+        n_new = int(np.ceil(time[-1] / duration - 1e-9))
+        new_time = np.arange(n_new + 2) * duration
+        interp_func = PchipInterpolator(time, scurve, extrapolate=False,
+                                        **(interp_kwargs or {}))
+        # Beyond the last known ordinate the S-Curve stays at its plateau
+        scurve_new = np.nan_to_num(interp_func(new_time), nan=scurve[-1])
+        scurve_new[new_time <= time[0]] = scurve[0]
+        uh_new = np.diff(scurve_new, prepend=scurve_new[0])
+        uh_new = pd.Series(np.clip(uh_new, 0, None), index=new_time)
 
-        # Ensure that the unit hydrograph acummulates a volume of 1mm
+        # Drop the trailing zeros but keep a single zero at the end
+        last = np.flatnonzero(uh_new.values > 0)
+        if last.size == 0:
+            raise RuntimeError('Unit hydrograph is empty after resampling.')
+        uh_new = uh_new.iloc[:min(last[-1] + 2, len(uh_new))]
+        uh_new.iloc[0] = 0
+        uh_new.iloc[-1] = 0
+
+        # Ensure that the unit hydrograph accumulates a volume of 1mm
         volume = np.trapezoid(uh_new, uh_new.index*3600)
         volume = volume/self.geoparams['area']/1e3  # mm
         uh_new = uh_new/volume
@@ -721,18 +722,33 @@ class LumpedUnitHydrograph():
         self.scurve = self.get_SHydrograph()
         return self
 
-    def convolve(self, rainfall, **kwargs: Any) -> xr.DataArray:
+    _RATE_UNITS = ('mm/hr', 'mm/h', 'mm h-1', 'mm hr-1')
+    _DEPTH_UNITS = ('mm',)
+
+    def convolve(self, rainfall, units: str = None, **kwargs: Any
+                 ) -> xr.DataArray:
         """
-        Convolve rainfall with the unit hydrograph. All input types are
-        internally converted to xarray via obj2xarray so the output is
-        always an xr.DataArray with a numeric 'time' coordinate (hours).
+        Convolve effective rainfall with the unit hydrograph to obtain the
+        flood hydrograph. All input types are internally converted to xarray
+        via obj2xarray so the output is always an xr.DataArray with a numeric
+        'time' coordinate (hours).
+
+        Time convention: the rainfall value at time t is the rain that fell
+        during (t - timestep, t]. For storms built with RainStorm the value
+        at t=0 is NaN (undefined) and is treated as zero. Plain arrays and
+        lists are taken as consecutive pulses starting at t=0, so they get
+        times timestep, 2*timestep, ...
 
         Args:
             rainfall (pd.Series | pd.DataFrame | np.ndarray | list |
-                xr.DataArray): Rainfall data. For pandas and xarray inputs
+                xr.DataArray): Effective rainfall. For pandas and xarray inputs
                 the index / 'time' coordinate values must be numeric hours
-                matching self.timestep. For numpy arrays and lists the
-                discretization is assumed to match self.timestep.
+                matching self.timestep.
+            units (str, optional): Units of the rainfall: a depth per pulse
+                ('mm') or a rate ('mm/hr'). If None, they are read from the
+                'units' attribute of xarray inputs; otherwise rainfall is
+                assumed to be a depth in mm (with a warning for xarray inputs
+                without units).
             kwargs: Additional keyword arguments passed to xarray.apply_ufunc.
 
         Raises:
@@ -740,13 +756,17 @@ class LumpedUnitHydrograph():
                 self.timestep.
 
         Returns:
-            xr.DataArray: Flood hydrograph with a numeric 'time' coordinate.
+            xr.DataArray: Flood hydrograph [m3/s] with a numeric 'time'
+                coordinate.
         """
+        import scipy.signal as sg
         # Convert rainfall to xarray DataArray
         if isinstance(rainfall, xr.DataArray):
             da = rainfall
         else:
             da = obj2xarray(rainfall)
+            if da.ndim == 0:
+                da = da.expand_dims('time')
             # Rename axis-0 dimension to 'time'
             first_dim = da.dims[0]
             if first_dim != 'time':
@@ -754,19 +774,39 @@ class LumpedUnitHydrograph():
             # For non-indexed inputs assign numeric hour coordinates
             if not isinstance(rainfall, (pd.Series, pd.DataFrame)):
                 n = da.sizes['time']
-                da = da.assign_coords(time=np.arange(n) * self.timestep)
-                
-        time_vals = da['time'].values
-        dt = float(time_vals[1] - time_vals[0])
-        if dt != self.timestep:
-            text = 'Rain series and unit hydrograph time resolution must match.'
-            raise RuntimeError(text)
-        n_out = len(time_vals) + len(self.unithydro) - 1
-        new_time = np.arange(n_out) * self.timestep
+                da = da.assign_coords(time=(np.arange(n) + 1) * self.timestep)
+
+        # Units: rates are converted to depths per pulse
+        if units is None:
+            units = da.attrs.get('units')
+            if units is None:
+                units = 'mm'
+                if isinstance(rainfall, xr.DataArray):
+                    warnings.warn("Rainfall has no 'units' attribute; "
+                                  "assuming depth per pulse in mm.")
+        if units in self._RATE_UNITS:
+            depth = da * self.timestep
+        elif units in self._DEPTH_UNITS:
+            depth = da
+        else:
+            raise ValueError(f"Unknown rainfall units '{units}'. Use one of "
+                             f"{self._DEPTH_UNITS + self._RATE_UNITS}.")
+
+        time_vals = depth['time'].values
+        if len(time_vals) > 1:
+            dt = float(time_vals[1] - time_vals[0])
+            if not np.isclose(dt, self.timestep, rtol=1e-6):
+                text = ('Rain series and unit hydrograph time resolution '
+                        f'must match ({dt} != {self.timestep}).')
+                raise RuntimeError(text)
+
+        # Full convolution: c[n] = sum_i r_i * uh[n - i]. The pulse r_i
+        # starts at t_i - dt, so c[n] is the flow at t_0 - dt + n * dt.
+        first_is_undefined = bool(depth.isel(time=0).isnull().all())
         uh_da = xr.DataArray(self.unithydro.values, dims=['uh_time'])
         hydrograph = xr.apply_ufunc(
             sg.convolve,
-            da,
+            depth.fillna(0),
             uh_da,
             input_core_dims=[['time'], ['uh_time']],
             output_core_dims=[['time']],
@@ -774,7 +814,14 @@ class LumpedUnitHydrograph():
             vectorize=True,
             **kwargs
         )
+        n_out = hydrograph.sizes['time']
+        new_time = time_vals[0] + (np.arange(n_out) - 1) * self.timestep
         hydrograph = hydrograph.assign_coords(time=new_time)
+        if first_is_undefined:
+            # Undefined first pulse (t=0 of a storm): start at its time
+            hydrograph = hydrograph.isel(time=slice(1, None))
+        hydrograph = hydrograph.transpose('time', ...)
+        hydrograph['time'].attrs = {'standard_name': 'time', 'units': 'hr'}
         hydrograph.attrs = {'units': 'm3/s',
                             'standard_name': 'flood_hydrograph'}
         hydrograph.name = 'q'

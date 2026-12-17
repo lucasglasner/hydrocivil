@@ -152,7 +152,7 @@ def raster_counts(raster: xr.DataArray,
             Option 1:
                 Returns a table with this format:
                 +-------+----------+----------+
-                | INDEX | PROPERTY | FRACTION |
+                | INDEX | CLASS    | FRACTION |
                 +-------+----------+----------+
                 |     0 | A        |          |
                 |     1 | B        |          |
@@ -171,26 +171,61 @@ def raster_counts(raster: xr.DataArray,
 
             Defaults to 1.
     Returns:
-        counts (pandas.DataFrame): Results table
+        counts (pandas.DataFrame): Results table with columns 'class' and
+            'fraction' (option 1) or 'fraction' (option 2), sorted from the
+            most to the least frequent class. NaN cells are ignored.
     """
-    try:
-        counts = raster.to_series().value_counts()
-        counts = counts/counts.sum()
-        if output_type == 1:
-            counts = counts.reset_index().rename({raster.name: 'class'},
-                                                 axis=1)
-        elif output_type == 2:
-            counts.index = [f'f{raster.name}_{i}' for i in counts.index]
-            counts = pd.DataFrame(counts)
-        else:
-            raise RuntimeError(f'{output_type} must only be 1 or 2.')
-    except Exception as e:
-        if raster.name is None:
-            raster.name = 'raster'
-        counts = pd.DataFrame([], columns=[raster.name],
-                              index=[0])
-        warnings.warn('Raster counting Error:'+f'{e}')
-    return counts
+    name = raster.name if raster.name is not None else 'raster'
+    values = np.asarray(raster.values).ravel()
+    if values.dtype.kind == 'f':
+        values = values[~np.isnan(values)]
+    classes, counts = np.unique(values, return_counts=True)
+    order = np.argsort(-counts, kind='stable')  # most frequent class first
+    fractions = counts[order] / max(counts.sum(), 1)
+    classes = classes[order]
+    if output_type == 1:
+        return pd.DataFrame({'class': classes, 'fraction': fractions})
+    elif output_type == 2:
+        index = [f'f{name}_{c}' for c in classes]
+        return pd.DataFrame({'fraction': fractions}, index=index)
+    raise RuntimeError(f'output_type={output_type} must only be 1 or 2.')
+
+
+def clip_vector(gdf: gpd.GeoDataFrame | gpd.GeoSeries,
+                mask: gpd.GeoDataFrame | gpd.GeoSeries
+                ) -> gpd.GeoDataFrame | gpd.GeoSeries:
+    """
+    Clip vector geometries with a polygon mask. Same result as
+    geopandas.clip but much faster for many features and complex masks
+    (e.g. polygonized rasters): only the geometries that cross the mask
+    boundary are intersected, the ones completely inside are kept as they
+    are.
+
+    Args:
+        gdf (gpd.GeoDataFrame | gpd.GeoSeries): Geometries to clip.
+        mask (gpd.GeoDataFrame | gpd.GeoSeries): Polygon mask in the same CRS.
+
+    Returns:
+        Clipped geometries (features outside the mask are dropped).
+    """
+    import shapely
+    if len(gdf) == 0:
+        return gdf.copy()
+    mask_geom = shapely.union_all(np.asarray(mask.geometry.values))
+    shapely.prepare(mask_geom)
+    geoms = np.asarray(gdf.geometry.values)
+    hits = shapely.intersects(mask_geom, geoms)
+    inside = shapely.contains_properly(mask_geom, geoms)
+    crossing = hits & ~inside
+    new_geoms = geoms.copy()
+    new_geoms[crossing] = shapely.intersection(geoms[crossing], mask_geom)
+    out = gdf.copy()
+    out = out.set_geometry(gpd.GeoSeries(new_geoms, index=gdf.index,
+                                         crs=gdf.crs)) \
+        if isinstance(out, gpd.GeoDataFrame) else \
+        gpd.GeoSeries(new_geoms, index=gdf.index, crs=gdf.crs)
+    out = out[hits]
+    return out[~out.geometry.is_empty]
 
 
 def rasterize(vector: gpd.GeoDataFrame, raster: xr.DataArray, **kwargs

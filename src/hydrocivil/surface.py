@@ -396,14 +396,19 @@ def SCS_EquivalentCurveNumber(pr: int | float | ArrayLike,
         Hidráulica. Pontificia Universidad Católica de Chile. Santiago, Chile.
 
     Returns:
-        (1D array_like or float): Equivalent curve number
+        (1D array_like or float): Equivalent curve number. NaN where there is
+            no runoff (pr_eff <= 0), because then any curve number with an
+            initial abstraction larger than pr reproduces the observation.
     """
+    pr = np.asarray(pr, dtype=float)
+    pr_eff = np.asarray(pr_eff, dtype=float)
     a = r**2
     b = -2*r*pr-pr_eff*(1-r)
     c = pr**2-pr_eff*pr
     S_eq = (-b-(b**2-4*a*c)**0.5)/2/a
     CN_eq = 1000*cfactor/(S_eq+10*cfactor)
-    return CN_eq
+    CN_eq = np.where(pr_eff > 0, CN_eq, np.nan)
+    return float(CN_eq) if CN_eq.ndim == 0 else CN_eq
 
 
 def SCS_EffectiveRainfall(pr: int | float | ArrayLike,
@@ -578,9 +583,8 @@ class InfiltrationModel:
                                  if d != 'time']
         infr_cum = (pr_cum - pr_eff_cum).transpose(*dims_order)
 
-        infr = infr_cum.diff('time')
+        infr = infr_cum.diff('time', label='upper')
         infr = infr.reindex({'time': pr.time.values}) / timestep
-        infr[0] = infr_cum.isel(time=0)
         return infr
 
     def _infiltrate_Horton(self, pr: xr.DataArray, params: HortonParams,
@@ -716,8 +720,11 @@ class InfiltrationModel:
         }
         infr = _dispatch[self.method](pr, model_params, **ufunc_kwargs)
 
+        # Undefined precipitation pulses (e.g. the t=0 value of a storm,
+        # which is NaN by convention) stay undefined in the outputs
+        infr = infr.where(pr.notnull())
         pr_eff = pr - infr
-        pr_eff = pr_eff.where(pr_eff >= 0).fillna(0)
+        pr_eff = pr_eff.where(~(pr_eff < 0), 0)
 
         infr.attrs = {'standard_name': 'infiltration rate', 'units': 'mm/hr'}
         pr_eff.attrs = {'standard_name': 'effective precipitation rate',
@@ -762,15 +769,18 @@ class LandSurface:
         distributions and other relevant statistics.
         """
         if 'cn' in self.lulc.variables:
-            if 'cn1' not in self.lulc.variables:
-                self.lulc['cn1'] = cn_correction(self.lulc['cn'], amc='I')
+            # The input 'cn' raster is taken as the normal condition (AMC II)
+            # and kept as 'cn2'. 'cn' is always rebuilt from 'cn2', so
+            # processing the land cover more than once does not apply the
+            # antecedent moisture correction twice.
             if 'cn2' not in self.lulc.variables:
-                self.lulc['cn2'] = cn_correction(self.lulc['cn'], amc='II')
+                self.lulc['cn2'] = self.lulc['cn'].copy()
+            if 'cn1' not in self.lulc.variables:
+                self.lulc['cn1'] = cn_correction(self.lulc['cn2'], amc='I')
             if 'cn3' not in self.lulc.variables:
-                self.lulc['cn3'] = cn_correction(self.lulc['cn'], amc='III')
-            if 'amc' in kwargs.keys():
-                self.lulc['cn'] = cn_correction(self.lulc['cn'],
-                                                amc=kwargs['amc'])
+                self.lulc['cn3'] = cn_correction(self.lulc['cn2'], amc='III')
+            amc = kwargs.get('amc', getattr(self, 'amc', 'II'))
+            self.lulc['cn'] = cn_correction(self.lulc['cn2'], amc=amc)
 
         # LULC derived params
         counts, averages = [], []
@@ -818,7 +828,8 @@ class LandSurface:
 
         # Curve number counts
         cn_counts = raster_counts(self.lulc.cn)
-        weights, cn_values = cn_counts['counts'].values, cn_counts['cn'].values
+        weights = cn_counts['fraction'].values
+        cn_values = cn_counts['class'].values
         cn_values = np.expand_dims(cn_values, axis=-1)
 
         # Broadcast curve number and pr arrays

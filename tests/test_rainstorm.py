@@ -15,10 +15,6 @@ import xarray as xr
 
 from hydrocivil import RainStorm
 
-def _xfail(reason):
-    return pytest.mark.xfail(strict=True, reason=f'Etapa 1: {reason}')
-
-
 STORM_TYPES = [
     ('SCS_I24', {}),
     ('SCS_II24', {}),
@@ -42,15 +38,8 @@ def _storm(storm_type, timestep=0.5, rain24=100, **kwargs):
 
 
 # ------------------------------- mass balance ------------------------------- #
-# scipy distributions with pdf(0) > 0 start the cumulative curve above zero
-STORM_TYPES_T0 = [pytest.param(*p, marks=_xfail('cumulative curve of a '
-                                                 'scipy distribution with '
-                                                 'pdf(0)>0 starts above 0'))
-                  if p[0] == 'norm' else p for p in STORM_TYPES]
-
-
 @pytest.mark.parametrize('timestep', TIMESTEPS)
-@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES_T0)
+@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
 def test_24h_storm_accumulates_rain24(storm_type, kwargs, timestep):
     storm = _storm(storm_type, timestep, **kwargs).compute(24)
     assert float(storm.pr_cum.isel(time=0)) == 0
@@ -70,32 +59,35 @@ def test_storm_accumulates_rdf_for_multiple_durations(storm_type, kwargs,
                                                               abs=1e-6)
 
 
-@pytest.mark.xfail(strict=True, reason='Etapa 1: alternating block loses '
-                   'mass when the duration is not a multiple of the timestep')
-def test_altblock_non_multiple_duration_mass():
-    storm = _storm('alternating_block', timestep=0.5).compute(12.3)
+@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
+def test_non_multiple_duration_mass(storm_type, kwargs):
+    storm = _storm(storm_type, timestep=0.5, **kwargs).compute(12.3)
     expected = float(_expected_rain(storm, 12.3))
+    assert float(storm.time.max()) == 12.5
     assert float(storm.pr_cum.isel(time=-1)) == pytest.approx(expected,
                                                               abs=1e-6)
 
 
-def test_pr_depth_is_difference_of_cumulative():
-    storm = _storm('SCS_I24').compute(24)
+@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
+def test_pulses_are_difference_of_cumulative(storm_type, kwargs):
+    storm = _storm(storm_type, **kwargs).compute(24)
     diff = storm.pr_cum.diff('time')
     np.testing.assert_allclose(storm.pr_depth.isel(time=slice(1, None)),
                                diff, atol=1e-9)
+    np.testing.assert_allclose(storm.pr.isel(time=slice(1, None)),
+                               diff / storm.timestep, atol=1e-9)
+    assert float(storm.pr_depth.min()) >= 0
 
 
 # ----------------------------- t=0 convention ------------------------------ #
-@pytest.mark.xfail(strict=True, reason='Etapa 1: pr and pr_depth must be NaN '
-                   'at t=0 (pulses are defined by the difference with the '
-                   'previous time step)')
 @pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
 def test_t0_pulses_are_nan(storm_type, kwargs):
     storm = _storm(storm_type, **kwargs).compute(24)
     assert bool(storm.pr.isel(time=0).isnull().all())
     assert bool(storm.pr_depth.isel(time=0).isnull().all())
     assert float(storm.pr_cum.isel(time=0)) == 0
+    # only t=0 is undefined
+    assert int(storm.pr.isnull().sum()) == 1
 
 
 def test_idf_at_zero_duration():
@@ -114,8 +106,9 @@ def test_ndim_storm_with_onset_and_tail():
                   tail_duration=5)
 
     assert set(storm.pr.dims) == {'time', 'y', 'x'}
-    # total time = max(duration) + max(onset) + tail
-    assert float(storm.time.max()) == pytest.approx(24 + 3 + 5)
+    # time axis ends when the latest storm ends, plus the tail
+    assert float(storm.time.max()) == pytest.approx(
+        float((duration + onset).max()) + 5)
     expected = _expected_rain(storm, duration)
     np.testing.assert_allclose(storm.pr_cum.isel(time=-1), expected,
                                atol=1e-6)
@@ -127,15 +120,7 @@ def test_ndim_storm_with_onset_and_tail():
         assert float(before.max()) == 0
 
 
-STORM_TYPES_VECTOR = [pytest.param(*p, marks=_xfail('alternating block fails '
-                                                     'when rain24 has a '
-                                                     'dimension without '
-                                                     'coordinates'))
-                      if p[0] == 'alternating_block' else p
-                      for p in STORM_TYPES]
-
-
-@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES_VECTOR)
+@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
 def test_vector_rain24(storm_type, kwargs):
     rain24 = xr.DataArray([40., 80., 120.], dims=['member'])
     storm = RainStorm(storm_type, timestep=0.5, rain24=rain24,
@@ -152,6 +137,44 @@ def test_idf_fit_with_reference_gauge(idf_model_type):
     storm.compute(24)
     assert float(storm.pr_cum.isel(time=-1)) == pytest.approx(100, rel=1e-3)
     assert float(storm.rsquared_) > 0.9
+
+
+@pytest.mark.parametrize('storm_type, kwargs', STORM_TYPES)
+def test_fractional_onset_keeps_mass(storm_type, kwargs):
+    storm = _storm(storm_type, **kwargs).compute(6, onset_time=1.3,
+                                                 tail_duration=2)
+    expected = float(_expected_rain(storm, 6))
+    assert float(storm.pr_cum.sel(time=1.0)) == 0
+    assert float(storm.pr_cum.isel(time=-1)) == pytest.approx(expected,
+                                                              abs=1e-6)
+
+
+def test_zero_duration_cell_has_no_rain():
+    duration = xr.DataArray([0., 6.], dims=['cell'])
+    storm = _storm('SCS_I24').compute(duration)
+    assert float(storm.pr_cum.isel(cell=0).max()) == 0
+    assert float(storm.pr_cum.isel(cell=1, time=-1)) > 0
+
+
+def test_triangular_peak_position():
+    storm = _storm('triangular', timestep=0.25, peak_time_ratio=0.25)
+    storm.compute(12)
+    assert float(storm.pr.idxmax('time')) == pytest.approx(3, abs=0.25)
+
+
+def test_altblock_largest_block_at_center():
+    storm = _storm('alternating_block', timestep=1).compute(9)
+    depth = storm.pr_depth.isel(time=slice(1, None)).values
+    assert np.argmax(depth) == 9 // 2
+    # first block of the rainfall-duration curve is the largest one
+    assert depth.max() == pytest.approx(float(_expected_rain(storm, 1)))
+
+
+@pytest.mark.parametrize('flip', [False, True])
+def test_scipy_storm_flip(flip):
+    storm = _storm('gamma', a=2, loc=0, scale=0.1, flip=flip).compute(24)
+    peak = float(storm.pr.idxmax('time'))
+    assert (peak > 12) == flip
 
 
 def test_unknown_storm_type():

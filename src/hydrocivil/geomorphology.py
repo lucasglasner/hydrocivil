@@ -288,23 +288,30 @@ def rivers2graph(gdf_segments: gpd.GeoDataFrame, multigraph=False
     gdf_segments = gdf_segments.reset_index(drop=True)
     gdf_segments['length'] = gdf_segments.geometry.length
 
-    # Create a networkx directed acyclic graph with edge attributes
+    # Create a networkx directed acyclic graph. Nodes are the first and last
+    # vertex of each segment (segments must be digitized downstream). Only
+    # the segment id and length are stored in the edges: the rest of the
+    # attributes stay in gdf_segments (vectorized, no per-row Python loop).
     import networkx as nx
+    import shapely
     G = nx.MultiDiGraph() if multigraph else nx.DiGraph()
     G.graph["crs"] = gdf_segments.crs
 
-    key = 0
-    for ids, row in zip(gdf_segments.index, gdf_segments.itertuples()):
-        first = row.geometry.coords[0]
-        last = row.geometry.coords[-1]
-
-        data = [r for r in row][1:]
-        attributes = dict(zip(gdf_segments.columns, data))
-        if multigraph:
-            G.add_edge(first, last, segment_id=ids, key=key, **attributes)
-            key += 1
-        else:
-            G.add_edge(first, last, segment_id=ids, **attributes)
+    geoms = np.asarray(gdf_segments.geometry.values)
+    first = shapely.get_coordinates(shapely.get_point(geoms, 0))
+    last = shapely.get_coordinates(shapely.get_point(geoms, -1))
+    first = list(map(tuple, first))
+    last = list(map(tuple, last))
+    ids = gdf_segments.index.to_numpy()
+    lengths = gdf_segments['length'].to_numpy()
+    if multigraph:
+        G.add_edges_from(
+            (u, v, k, {'segment_id': i, 'length': L})
+            for k, (u, v, i, L) in enumerate(zip(first, last, ids, lengths)))
+    else:
+        G.add_edges_from(
+            (u, v, {'segment_id': i, 'length': L})
+            for u, v, i, L in zip(first, last, ids, lengths))
 
     # Assign a topological order
     topo_order = list(nx.topological_sort(G))
@@ -424,10 +431,14 @@ def terrain_exposure(aspect: xr.DataArray,
 
 
 def tc_SCS(mriverlen: float, meanslope: float,
-           cn: float, **kwargs: Any) -> float:
+           cn: float, cn2: float = None, **kwargs: Any) -> float:
     """
     USA Soil Conservation Service (SCS) method.
     Valid for rural basins ¿?.
+
+    The curve number acts here as a retardance factor of the watershed
+    surface, so it corresponds to normal antecedent moisture conditions
+    (AMC II), not to the moisture-adjusted value used for runoff.
 
     Reference:
         Part 630 National Engineering Handbook. Chapter 15. NRCS 
@@ -437,11 +448,15 @@ def tc_SCS(mriverlen: float, meanslope: float,
         mriverlen (float): Main river length in (km)
         meanslope (float): Mean slope in m/m
         cn (float): Basin curve number (dimensionless)
+        cn2 (float, optional): Basin curve number for AMC II. If given it is
+            used instead of cn.
         **kwargs do nothing
 
     Returns:
         Tc (float): Concentration time (minutes)
     """
+    if cn2 is not None:
+        cn = cn2
     mriverlen_ft = 3280.84*mriverlen
     potentialstorage_inch = SCS_MaximumRetention(cn, cfactor=1)
     slope_perc = meanslope*100

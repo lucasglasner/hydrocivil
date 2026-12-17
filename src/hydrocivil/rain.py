@@ -646,18 +646,14 @@ class RainStorm(IDF):
                 - For theoretical design methods: No extra parameters needed.
                 - For SciPy distributions: `loc`, `scale`, and shape params.
         """
-        # Avoid mutable default
-        if storm_kwargs is None:
-            storm_kwargs = {}
-
         # Check design computation path
         if storm_type in self.PREDEFINED_STORMS:
             self.pr_dimless = self._predefined_hyetograph(storm_type)
-            self._pr_dimless_cum = self.pr_dimless.cumsum()
+            self._pr_dimless_cum = self._normalize_cumulative(
+                self.pr_dimless.cumsum())
         elif _is_scipy_distribution(storm_type):
-            self.pr_dimless = self._scipy_hyetograph(storm_type,
-                                                     **storm_kwargs)
-            self._pr_dimless_cum = self.pr_dimless.cumsum()
+            self.pr_dimless, self._pr_dimless_cum = self._scipy_hyetograph(
+                storm_type, **storm_kwargs)
         elif storm_type in ['triangular', 'alternating_block',
                             'instant_intensity']:
             if idf_scaling is False:
@@ -701,42 +697,30 @@ class RainStorm(IDF):
         return pycopy.deepcopy(self)
 
 # --------------------------------- Utilities -------------------------------- #
-    def _build_time_axes(self, total_duration: float, tail_duration: float
-                         ) -> tuple[np.ndarray, np.ndarray]:
+    def _build_time_axis(self, storm_end: float, tail_duration: float
+                         ) -> xr.DataArray:
         """
-        Build base and extended time arrays.
+        Build the storm time axis [hr]. It goes from 0 to the end of the
+        latest storm (onset + duration) rounded up to a multiple of the
+        timestep, and is then extended by tail_duration (also rounded up).
         """
-        dt_eps = self.timestep * 1e-3
-        base_time = np.arange(0, total_duration + dt_eps, self.timestep)
-        extended_time = np.arange(0, total_duration + tail_duration + dt_eps,
-                                  self.timestep)
-        base_time = xr.DataArray(base_time, dims=['time'],
-                                 coords={'time': base_time})
-        base_time['time'].attrs = {'standard_name': 'time', 'units': 'hr'}
-        extended_time = xr.DataArray(extended_time, dims=['time'],
-                                     coords={'time': extended_time})
-        extended_time['time'].attrs = {'standard_name': 'time', 'units': 'hr'}
-        return base_time, extended_time
+        dt = self.timestep
+        n_storm = int(np.ceil(storm_end / dt - 1e-9))
+        n_tail = int(np.ceil(tail_duration / dt - 1e-9))
+        time = np.arange(n_storm + n_tail + 1) * dt
+        time = xr.DataArray(time, dims=['time'], coords={'time': time})
+        time['time'].attrs = {'standard_name': 'time', 'units': 'hr'}
+        return time
 
-    def _shift_timeseries_1d(self, arr: np.ndarray,
-                             shift_hours: float) -> np.ndarray:
-        """Shift cumulative time series forward by prepending zeros."""
-        if shift_hours <= 0:
-            return arr
-        shift_steps = int(np.round(shift_hours / self.timestep))
-        return np.concatenate([np.zeros(shift_steps), arr])[:len(arr)]
-
-    def _apply_onset_time(self, da: xr.DataArray,
-                          xr_onset_time: xr.DataArray) -> xr.DataArray:
-        """Apply onset time delay to da"""
-        if (xr_onset_time == 0).all():
-            return da
-        da_shifted = xr.apply_ufunc(self._shift_timeseries_1d, da,
-                                    xr_onset_time, input_core_dims=[
-                                        ['time'], []],
-                                    output_core_dims=[['time']],
-                                    vectorize=True)
-        return da_shifted.transpose(*da.dims)
+    @staticmethod
+    def _normalize_cumulative(cum: pd.Series) -> pd.Series:
+        """Rescale a dimensionless cumulative hyetograph to go from 0 to 1."""
+        cum = cum - cum.iloc[0]
+        total = cum.iloc[-1]
+        if not total > 0:
+            raise ValueError('Dimensionless hyetograph has no rainfall in '
+                             'the normalized time interval [0, 1].')
+        return cum / total
 
 # -------------------- IDF functionality and design storms ------------------- #
     def fit(self, parametric: bool = True, idf_model_type: int = 2,
@@ -792,39 +776,52 @@ class RainStorm(IDF):
 
     def _scipy_hyetograph(self, kind: str, loc: float = 0.5, scale: float = 0.1,
                           flip: bool = False, n: int = 1000, **kwargs: Any
-                          ) -> pd.Series:
-        """Synthetic hyetograph generator function for any of scipy
-        distributions. The synthetic hyetograph will be built with the given
-        loc, scale and scipy default parameters.
+                          ) -> tuple[pd.Series, pd.Series]:
         """
-        time_dimless = np.linspace(0, 1, n)
+        Synthetic hyetograph built from any scipy.stats distribution with the
+        given loc, scale and shape parameters, defined on the normalized time
+        interval [0, 1]. The cumulative curve comes from the distribution's
+        CDF, rescaled so it goes exactly from 0 to 1 (the part of the
+        distribution outside [0, 1] is discarded).
+
+        Returns:
+            (tuple): dimensionless hyetograph (fraction of the total rainfall
+                per normalized time step) and its cumulative curve.
+        """
         import scipy.stats as st
+        time_dimless = np.linspace(0, 1, n)
         distr = getattr(st, kind)
-        shyeto = distr.pdf(time_dimless, loc=loc, scale=scale, **kwargs)
-        shyeto /= np.sum(shyeto)  # Normalize to sum 1
+        cdf = distr.cdf(time_dimless, loc=loc, scale=scale, **kwargs)
         if flip:
-            shyeto = shyeto[::-1]
-        return pd.Series(shyeto, index=time_dimless)
+            # Mirror the hyetograph in time: F'(x) = F(1) - F(1 - x)
+            cdf = cdf[-1] - cdf[::-1]
+        cum = self._normalize_cumulative(pd.Series(cdf, index=time_dimless))
+        pr_dimless = cum.diff().fillna(0)
+        return pr_dimless, cum
 
-    def _dimensionless_shyeto(self, base_time: np.ndarray,
-                              xr_duration: xr.DataArray,
-                              **interp_kwargs) -> xr.DataArray:
+    def _cumfraction_shyeto(self, x: xr.DataArray, **interp_kwargs
+                            ) -> xr.DataArray:
         """
-        Interpolate cached dimensionless cumulative hyetograph over
-        normalized time per cell.
+        Evaluate the dimensionless cumulative hyetograph (0 to 1) at the
+        normalized storm times x (0 to 1).
         """
-        source_cum = xr.DataArray(
-            self._pr_dimless_cum.values,
-            dims=['source_time'],
-            coords={'source_time': self.pr_dimless.index.values}
-        )
-        norm_time = (base_time / xr_duration).clip(0, 1)
-        shyeto = source_cum.interp(source_time=norm_time, **interp_kwargs)
+        source = xr.DataArray(
+            self._pr_dimless_cum.values, dims=['source_time'],
+            coords={'source_time': self._pr_dimless_cum.index.values})
+        frac = source.interp(source_time=x, **interp_kwargs)
+        return frac.reset_coords(drop=True)
 
-        # Normalize final value to 1.0 to ensure pr_cum matches rainfall
-        shyeto = shyeto / shyeto.isel(time=-1, drop=False)
-        shyeto = shyeto.assign_coords(time=base_time)
-        return shyeto
+    @staticmethod
+    def _cumfraction_triangular(x: xr.DataArray, peak_time_ratio: float
+                                ) -> xr.DataArray:
+        """
+        Cumulative fraction (0 to 1) of a triangular hyetograph that starts
+        at x=0, peaks at x=peak_time_ratio and ends at x=1.
+        """
+        r = peak_time_ratio
+        rising = x**2 / r
+        falling = 1 - (1 - x)**2 / (1 - r)
+        return xr.where(x <= r, rising, falling)
 
 # ----------------------------------- Core ----------------------------------- #
     def _build_inputs(self,
@@ -883,145 +880,148 @@ class RainStorm(IDF):
         rain = rain.reset_coords(drop=True)
         return rain
 
-    def _build_triangular(self, base_time: np.ndarray,
-                          xr_duration: xr.DataArray, peak_time_ratio: float,
-                          **interp_kwargs) -> tuple[xr.DataArray,
-                                                    xr.DataArray]:
+    def _cum_altblock(self, tau: xr.DataArray, xr_duration: xr.DataArray,
+                      **interp_kwargs) -> xr.DataArray:
         """
-        Generate cumulative and incremental rainfall using the triangular
-        hyetograph method.
-        """
-        if peak_time_ratio is None:
-            peak_time_ratio = 0.5  # Default to symmetric triangle
-        if not (0 < peak_time_ratio < 1):
-            raise ValueError(
-                "peak_time_ratio must be between 0 and 1 (dimensionless)")
-        pp = self._evaluate_rdf(xr_duration, **interp_kwargs)
-        prate = 2 * pp / xr_duration
-        ptime = abs(xr_duration * peak_time_ratio - base_time).idxmin('time')
+        Cumulative rainfall [mm] of the alternating block method (Chow et al.,
+        1988) evaluated at the elapsed storm times tau.
 
-        # Build hyetograph
-        pr = xr.full_like(prate, np.nan).copy().expand_dims(
-            {'time': base_time}).copy()
-        pr.loc[{'time': ptime}] = prate
-        pr.loc[{'time': 0}] = 0
-        pr.loc[{'time': xr_duration}] = 0
-        pr = pr.interpolate_na(dim='time', method='linear').fillna(0)
-        pr_depth = pr * self.timestep
-        pr_cum = pr_depth.cumsum('time')
-        return pr_cum, pr_depth, pr
-
-    def _build_altblock(self, base_time: np.ndarray,
-                        xr_duration: xr.DataArray,
-                        **interp_kwargs) -> tuple[xr.DataArray,
-                                                  xr.DataArray]:
+        The storm of duration D is split in n = ceil(D / timestep) blocks. The
+        block depths are the increments of the rainfall-duration curve,
+        P(min(k*dt, D)) - P((k-1)*dt), so the last block is partial when D is
+        not a multiple of the timestep and the storm always accumulates P(D).
+        Blocks are rearranged with the largest one at the center, alternating
+        to the left and right.
         """
-        Generate cumulative and incremental rainfall using the alternating
-        block method.
-        """
-        dims = {dim: coord for dim, coord in xr_duration.coords.items()}
-        time = base_time.expand_dims(dims)
-        time = time.transpose('time', *dims.keys())
-        time = time.clip(0, xr_duration)
-        pr_cum = self._evaluate_rdf(time, **interp_kwargs)
-        pr_depth = pr_cum.diff('time').pad(time=(1, 0), constant_values=0)
-        pr_depth = pr_depth.assign_coords(time=pr_cum['time'])
-        pr = pr_depth / self.timestep
+        dt = self.timestep
+        n_max = int(np.ceil(float(xr_duration.max()) / dt - 1e-9))
+        grid = np.arange(n_max + 1) * dt
+        block_time = xr.DataArray(grid, dims=['block'])
+        durations = xr.where(block_time < xr_duration, block_time, xr_duration)
+        rain_k = self._evaluate_rdf(durations, **interp_kwargs)
+        n_blocks = np.ceil(xr_duration / dt - 1e-9).astype(int)
 
-        pr = xr.apply_ufunc(alternating_block_sort,
-                            pr.where(pr > 0),
-                            input_core_dims=[['time']],
-                            output_core_dims=[['time']],
-                            vectorize=True).transpose('time', *dims.keys())
-        pr = pr.pad(time=(1, 0), constant_values=0)
-        pr = pr.fillna(0).isel(time=slice(None, -1))
-        pr = pr.assign_coords(time=pr_cum['time'])
-        pr_depth = pr * self.timestep
-        pr_cum = pr_depth.cumsum('time')
-        return pr_cum, pr_depth, pr
+        def _arrange(rain_k: np.ndarray, n: int) -> np.ndarray:
+            n = int(n)
+            cum = np.zeros_like(rain_k, dtype=float)
+            if n > 0:
+                blocks = np.diff(rain_k[:n + 1])
+                cum[1:n + 1] = np.cumsum(alternating_block_sort(blocks))
+                cum[n + 1:] = cum[n]
+            return cum
 
-    def _build_shyeto(self, base_time: np.ndarray,
-                      xr_duration: xr.DataArray,
-                      **interp_kwargs) -> tuple[xr.DataArray, xr.DataArray]:
-        """
-        Build cumulative and incremental rainfall based on dimensionless
-        hyetograph scaling.
-        """
-        shyeto = self._dimensionless_shyeto(base_time,
-                                            xr_duration,
-                                            **interp_kwargs)
-        xr_rainfall = self._evaluate_rdf(xr_duration, **interp_kwargs)
-        pr_cum = shyeto * xr_rainfall
+        cum_k = xr.apply_ufunc(_arrange, rain_k, n_blocks,
+                               input_core_dims=[['block'], []],
+                               output_core_dims=[['block']],
+                               vectorize=True)
+        # Linear interpolation in time (np.interp clamps outside the grid:
+        # 0 before the onset and P(D) after the end of the storm)
+        cum = xr.apply_ufunc(lambda t, c: np.interp(t, grid, c),
+                             tau, cum_k,
+                             input_core_dims=[['time'], ['block']],
+                             output_core_dims=[['time']],
+                             vectorize=True)
+        return cum
 
-        # Differentiate to get precipitation rate
-        pr_depth = pr_cum.diff('time').pad(time=(1, 0), constant_values=0)
-        pr_depth = pr_depth.assign_coords(time=pr_cum['time'])
-        pr = pr_depth / self.timestep
-        return pr_cum, pr_depth, pr
+    def _check_mass_balance(self, pr_cum: xr.DataArray,
+                            pr_depth: xr.DataArray, rain: xr.DataArray,
+                            tolerance: float) -> None:
+        """
+        Warn if the storm does not accumulate the rainfall of the
+        rainfall-duration curve at the requested duration.
+        """
+        total = pr_cum.isel(time=-1, drop=True)
+        bias = max(float(abs(total - rain).max()),
+                   float(abs(pr_depth.sum('time') - total).max()))
+        scale = max(1.0, float(abs(rain).max()))
+        if bias > tolerance * scale:
+            warnings.warn(f'Mass balance error in storm computation. Max '
+                          f'bias: {bias:.3g} mm. Check input parameters.',
+                          UserWarning)
 
     def compute(self,
                 target_duration: int | float | ArrayLike,
                 onset_time: int | float | ArrayLike = 0,
                 tail_duration: float = 0,
-                interp_kwargs: dict = {'method': 'linear'}
+                interp_kwargs: dict = None,
+                mass_tolerance: float = 1e-6,
                 ) -> Type['RainStorm']:
         """
         Trigger computation of design storm for a given storm duration
         and total precipitation.
 
+        Every storm is built from its cumulative curve, which starts at 0 at
+        t=0 and accumulates exactly the rainfall of the rainfall-duration
+        curve at the requested duration (rain24 for a 24 hr storm).
+        Precipitation pulses are the numerical difference of the cumulative
+        curve: the value at time t is the rainfall that fell during
+        (t - timestep, t]. Because of that, pr_depth and pr are NaN at t=0.
+
         Args:
             target_duration (float or array_like): Storm duration in hours.
                 Can be scalar or broadcastable to rainfall/idf_curve (e.g.,
-                spatial grid with same dims).
+                spatial grid with same dims). Durations that are not a
+                multiple of the timestep end in the middle of a time step.
             onset_time (float or array_like, optional): Time delay in hours for
                 storm onset. If scalar, shifts all precipitation uniformly.
-                If array_like, allows spatially variable timing. Default is 0.
+                If array_like, allows spatially variable timing. Fractional
+                onsets (not multiple of the timestep) are allowed. Default 0.
             tail_duration (float, optional): Additional time in hours to extend
-                the time axis after the storm ends. Used to pad with zeros after
-                precipitation. Default is 0.
+                the time axis after the storm ends. Default is 0.
             interp_kwargs (dict): Extra arguments for time interpolation.
                 Defaults to {'method': 'linear'}.
+            mass_tolerance (float): Relative tolerance of the mass balance
+                check (a warning is raised if exceeded). Defaults to 1e-6.
 
         Returns:
             Updated class instance with computed storm.
         """
-        inputs = self._build_inputs(target_duration, onset_time)
-        (xr_target_duration, xr_onset_time) = inputs
-
-        # Build time axes
-        total_duration = xr_target_duration.max().item()
-        total_duration += float(xr_onset_time.max().item())
-        base_time, extended_time = self._build_time_axes(total_duration,
-                                                         tail_duration)
-
-        # Compute cumulative and incremental rainfall
-        if self.storm_type in ['instant_intensity']:
+        if interp_kwargs is None:
+            interp_kwargs = {'method': 'linear'}
+        if tail_duration < 0:
+            raise ValueError('tail_duration must be non-negative')
+        if self.storm_type == 'instant_intensity':
             raise NotImplementedError(
                 f"{self.storm_type} method not yet implemented.")
-        elif self.storm_type == 'triangular':
-            r = self.storm_kwargs.get('peak_time_ratio')
-            pr_cum, pr_depth, pr = self._build_triangular(base_time,
-                                                          xr_target_duration,
-                                                          peak_time_ratio=r,
-                                                          **interp_kwargs)
-        elif self.storm_type == 'alternating_block':
-            pr_cum, pr_depth, pr = self._build_altblock(base_time,
-                                                        xr_target_duration,
-                                                        **interp_kwargs)
+
+        xr_duration, xr_onset_time = self._build_inputs(target_duration,
+                                                        onset_time)
+
+        # Time axis and elapsed time since the onset of each storm
+        storm_end = float((xr_duration + xr_onset_time).max())
+        time = self._build_time_axis(storm_end, tail_duration)
+        tau = time - xr_onset_time
+
+        # Total storm rainfall from the rainfall-duration curve
+        rain = self._evaluate_rdf(xr_duration, **interp_kwargs)
+
+        # Cumulative rainfall [mm]
+        if self.storm_type == 'alternating_block':
+            pr_cum = self._cum_altblock(tau, xr_duration, **interp_kwargs)
         else:
-            pr_cum, pr_depth, pr = self._build_shyeto(base_time,
-                                                      xr_target_duration,
-                                                      **interp_kwargs)
+            safe_duration = xr_duration.where(xr_duration > 0, 1)
+            x = (tau / safe_duration).clip(0, 1)
+            if self.storm_type == 'triangular':
+                r = self.storm_kwargs.get('peak_time_ratio', 0.5)
+                if r is None:
+                    r = 0.5
+                if not 0 < r < 1:
+                    raise ValueError('peak_time_ratio must be between 0 and 1 '
+                                     '(dimensionless)')
+                frac = self._cumfraction_triangular(x, r)
+            else:
+                frac = self._cumfraction_shyeto(x, **interp_kwargs)
+            pr_cum = frac * rain
+        pr_cum = pr_cum.transpose('time', ...)
+        pr_cum = pr_cum.assign_coords(time=time['time'])
 
-        # Apply onset time shifts
-        pr_cum = self._apply_onset_time(pr_cum, xr_onset_time)
-        pr_depth = self._apply_onset_time(pr_depth, xr_onset_time)
-        pr = self._apply_onset_time(pr, xr_onset_time)
+        # Pulses as the numerical difference of the cumulative curve. The
+        # value at t is the rainfall during (t - dt, t], undefined at t=0.
+        pr_depth = pr_cum.diff('time', label='upper')
+        pr_depth = pr_depth.reindex(time=time['time'])
+        pr = pr_depth / self.timestep
 
-        # Reindex to extended time axis and fill NaNs with 0
-        pr = pr.reindex({'time': extended_time}).fillna(0)
-        pr_depth = pr_depth.reindex({'time': extended_time}).fillna(0)
-        pr_cum = pr_cum.reindex({'time': extended_time}, method='pad')
+        self._check_mass_balance(pr_cum, pr_depth, rain, mass_tolerance)
 
         # Assign names and attributes
         for _da in (pr, pr_cum, pr_depth):
@@ -1035,15 +1035,6 @@ class RainStorm(IDF):
 
         pr_depth.name, pr_depth.attrs = 'pr_depth', {
             'standard_name': 'precipitation depth', 'units': 'mm'}
-
-        # bias = pr.integrate('time') + pr_cum.isel(time=0, drop=True)
-        # bias = abs(bias-self.rain24).max()
-        # if bias > 1e-3:
-        #     warnings.warn(
-        #         f"Mass balance error detected in storm computation. "
-        #         f"Max bias: {bias:.4f} mm. Check input parameters.",
-        #         UserWarning
-        #     )
 
         # Update cached class attributes
         self.time = pr.coords['time']

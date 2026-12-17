@@ -69,7 +69,56 @@ def test_unithydrograph_regression(basin, method):
     assert volume / area / 1e3 == pytest.approx(1, rel=1e-3)
 
 
-@pytest.mark.xfail(strict=True, reason='Etapa 1: compute_params passes '
-                   'geography_kwargs to a method that takes no arguments')
 def test_compute_params_accepts_geography_kwargs(basin):
-    basin.copy().compute_params(geography_kwargs={'dummy': 1})
+    wshed = basin.copy()
+    wshed.compute_params(geography_kwargs={'perimeter_resolution': 1})
+    assert (wshed.geoparams.loc['perimeter', basin.fid]
+            >= basin.geoparams.loc['perimeter', basin.fid])
+
+
+def test_amc_is_applied_once(basin):
+    # build_basin uses amc='wet' (AMC III)
+    params = basin.geoparams[basin.fid]
+    assert params['cn'] == pytest.approx(params['cn3'])
+    wshed = basin.copy()
+    wshed.compute_params()
+    assert wshed.geoparams.loc['cn', basin.fid] == pytest.approx(params['cn'])
+
+
+# ------------------------- rainfall-runoff workflow ------------------------- #
+@pytest.mark.needs_lapack
+@pytest.mark.parametrize('timestep', [1, 0.5, 0.25])
+def test_hydrograph_volume_equals_effective_rain(basin, timestep):
+    from hydrocivil import RainStorm
+    storm = RainStorm('SCS_I24', timestep=timestep, rain24=100).fit()
+    storm.compute(24)
+    pr_eff, infr = basin.infiltrate(pr=storm.pr, method='SCS')
+    # t=0 stays undefined and rain = effective rain + losses
+    assert bool(pr_eff.isel(time=0).isnull())
+    np.testing.assert_allclose((pr_eff + infr).isel(time=slice(1, None)),
+                               storm.pr.isel(time=slice(1, None)))
+    basin.SynthUnitHydro('SCS', timestep=timestep)
+    q = basin.UnitHydro.convolve(pr_eff)
+    area = basin.geoparams.loc['area', basin.fid]
+    volume = np.trapezoid(q.values, q.time.values * 3600) / area / 1e3
+    assert volume == pytest.approx(float((pr_eff * timestep).sum()),
+                                   rel=1e-6)
+    assert float(q.time[0]) == 0
+
+
+def test_equivalent_curvenumber(basin):
+    curve = basin.get_equivalent_curvenumber()
+    cn = basin.lulc.cn
+    # undefined only for rainfall below the largest initial abstraction
+    assert curve.iloc[-1] == curve.iloc[-1]
+    assert curve.isnull().sum() < len(curve) / 2
+    curve = curve.dropna()
+    assert float(cn.min()) - 1e-6 <= curve.min()
+    assert curve.max() <= float(cn.max()) + 1e-6
+
+
+def test_lulc_counts_fractions_sum_one(basin):
+    from hydrocivil.misc import raster_counts
+    counts = raster_counts(basin.lulc.cn)
+    assert counts['fraction'].sum() == pytest.approx(1)
+    assert list(counts.columns) == ['class', 'fraction']

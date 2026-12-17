@@ -22,7 +22,7 @@ from typing import Any, Type, Tuple
 from osgeo import gdal
 from scipy.interpolate import interp1d
 
-from .misc import polygonize, rasterize
+from .misc import polygonize, rasterize, clip_vector
 from .misc import sharegrids, raster_distribution, raster_cross_section
 from .unithydrographs import LumpedUnitHydrograph as SUH
 from .geomorphology import basin_outlet, process_gdaldem
@@ -214,7 +214,7 @@ class Terrain:
         """
         if len(self.hypsometric_curve) == 0:
             warnings.warn('Computing hypsometric curve ...')
-            self.get_hypsometric_curve(**kwargs)
+            self.hypsometric_curve = self.get_hypsometric_curve(**kwargs)
         curve = self.hypsometric_curve
         if height < curve.index.min():
             return 0
@@ -238,7 +238,8 @@ class RiverBasin(Terrain, LandSurface):
                  lulc: xr.DataArray | xr.Dataset = None,
                  fid: str | int | float = None,
                  rivers: gpd.GeoSeries | gpd.GeoDataFrame = gpd.GeoDataFrame(),
-                 match_kwargs={},
+                 match_kwargs: dict = None,
+                 amc: str = 'II',
                  **kwargs) -> None:
         """
         Initialize RiverBasin with at least a basin polygon and a DEM.
@@ -254,6 +255,10 @@ class RiverBasin(Terrain, LandSurface):
             rivers (gpd.GeoSeries | gpd.GeoDataFrame, optional): River network
                 segments. Defaults to empty GeoDataFrame.
             match_kwargs (dict, optional): Extra arguments for grid matching.
+            amc (str, optional): Antecedent moisture condition used to adjust
+                the curve number ('cn' variable of lulc, taken as AMC II).
+                Options: 'dry'|'I', 'normal'|'II', 'wet'|'III'.
+                Defaults to 'II'.
             **kwargs: Additional keyword arguments.
         """
         # Init basin feature ID
@@ -263,12 +268,13 @@ class RiverBasin(Terrain, LandSurface):
             self.fid = 'Basin_'+f'{np.random.randint(1e6)}'.zfill(6)
 
         # Init parent constructor
+        self.amc = amc
         Terrain.__init__(self, dem=dem, **kwargs)
         if lulc is not None:
             LandSurface.__init__(self, lulc=lulc)
 
             # Match grids
-            self._matchgrids(**match_kwargs)
+            self._matchgrids(**(match_kwargs or {}))
         else:
             self.lulc = None
 
@@ -345,23 +351,31 @@ class RiverBasin(Terrain, LandSurface):
         self.basin['outlet_y'] = outlet.y
         return (outlet.y, outlet.x)
 
-    def _process_geography(self) -> pd.DataFrame:
+    def _process_geography(self, perimeter_resolution: float = None
+                           ) -> pd.DataFrame:
         """
         With the basin polygon this function computes the "geographical" or
         vector properties of the basin (i.e centroid coordinates, area,
         perimeter and outlet to centroid length.)
+
+        Args:
+            perimeter_resolution (float, optional): Tolerance (in CRS units)
+                used to simplify the basin boundary before measuring the
+                perimeter. Defaults to sqrt(area) / 50.
         """
         c1 = ('outlet_x' in self.basin.columns)
         c2 = ('outlet_y' in self.basin.columns)
-        if not (c1 or c2):
+        if not (c1 and c2):
             oy, ox = self._get_basinoutlet()
         else:
             oy, ox = self.basin.outlet_y.item(), self.basin.outlet_x.item()
 
         # General parameters
         area = self.basin.area.item()
-        resolution = area ** 0.5 / 50
-        perimeter = self.basin.boundary.simplify(resolution).length.item()
+        if perimeter_resolution is None:
+            perimeter_resolution = area ** 0.5 / 50
+        perimeter = self.basin.boundary.simplify(
+            perimeter_resolution).length.item()
         eqperimeter = 2 * np.sqrt(area * np.pi)
         self.set_parameter('EPSG', self.basin.crs.to_epsg())
         self.set_parameter('area', area/1e6)
@@ -400,6 +414,7 @@ class RiverBasin(Terrain, LandSurface):
         values in the parameters table. 
         """
         if self.lulc is not None:
+            kwargs.setdefault('amc', self.amc)
             super()._process_lulc(**kwargs)
             self.lulc_params.name = self.fid
             self.set_parameter(self.lulc_params.index.to_list(),
@@ -515,18 +530,19 @@ class RiverBasin(Terrain, LandSurface):
             **kwargs (Any): Additional keyword arguments for compute_params().
         """
         poly_mask = poly_mask.dissolve()
-        self.mask_vector = self.basin.clip(poly_mask.geometry)
+        self.mask_vector = clip_vector(self.basin, poly_mask)
         self.mask_raster = rasterize(self.mask_vector, self.dem.elevation)
 
         basin_kwargs = {
             'fid': self.fid,
+            'amc': self.amc,
             'basin': self.mask_vector,
             'dem': self.dem.where(self.mask_raster),
         }
         if self.lulc is not None:
             basin_kwargs['lulc'] = self.lulc.where(self.mask_raster)
         if self.rivers is not None and not self.rivers.empty:
-            nrivers = self.rivers.clip(self.mask_vector.geometry)
+            nrivers = clip_vector(self.rivers, self.mask_vector)
             nrivers = nrivers[nrivers.geometry.geom_type.isin(
                 ['LineString', 'MultiLineString'])]
             basin_kwargs['rivers'] = nrivers
