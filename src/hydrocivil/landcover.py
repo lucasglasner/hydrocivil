@@ -9,8 +9,8 @@ import xarray as xr
 from typing import Any, Tuple
 
 from .gis.raster import raster_counts
-from .loss.model import InfiltrationModel
-from .loss.scs import SCS_EffectiveRainfall, SCS_EquivalentCurveNumber, cn_correction
+from .loss.scs import (SCS_EffectiveRainfall, SCS_EquivalentCurveNumber,
+                       cn_correction)
 
 
 class LandSurface:
@@ -42,18 +42,11 @@ class LandSurface:
         distributions and other relevant statistics.
         """
         if 'cn' in self.lulc.variables:
-            # The input 'cn' raster is taken as the normal condition (AMC II)
-            # and kept as 'cn2'. 'cn' is always rebuilt from 'cn2', so
-            # processing the land cover more than once does not apply the
-            # antecedent moisture correction twice.
-            if 'cn2' not in self.lulc.variables:
-                self.lulc['cn2'] = self.lulc['cn'].copy()
-            if 'cn1' not in self.lulc.variables:
-                self.lulc['cn1'] = cn_correction(self.lulc['cn2'], amc='I')
-            if 'cn3' not in self.lulc.variables:
-                self.lulc['cn3'] = cn_correction(self.lulc['cn2'], amc='III')
-            amc = kwargs.get('amc', getattr(self, 'amc', 'II'))
-            self.lulc['cn'] = cn_correction(self.lulc['cn2'], amc=amc)
+            # 'cn' is the normal antecedent moisture condition (AMC II).
+            # 'cn1' (dry) and 'cn3' (wet) are corrected cell by cell, so
+            # their basin means are exact for loss.SCS(amc='I' / 'III').
+            self.lulc['cn1'] = cn_correction(self.lulc['cn'], amc='I')
+            self.lulc['cn3'] = cn_correction(self.lulc['cn'], amc='III')
 
         # LULC derived params
         counts, averages = [], []
@@ -117,38 +110,3 @@ class LandSurface:
         curve = pd.Series(curve, index=pr[:, 0])
         curve = curve.sort_index()
         return curve
-
-    def infiltrate(self, pr: xr.DataArray, method: str,
-                   **kwargs: Any) -> Tuple[xr.DataArray, xr.DataArray]:
-        """
-        Compute infiltration losses and effective precipitation for a given
-        rainfall rate time series.
-
-        Args:
-            pr (xr.DataArray): Precipitation rate [mm/hr] with a 'time'
-                dimension.
-            method (str): Infiltration method to use.
-                Options: 'SCS', 'Horton', 'Philip', 'GreenAmpt'.
-            **kwargs: Method-specific parameter overrides (e.g. cn=75 for
-                SCS). Any parameter not recognised by the method is forwarded
-                to xr.apply_ufunc inside InfiltrationModel.
-
-        Raises:
-            ValueError: If required parameters for the chosen method are
-                missing from both lulc_params and kwargs.
-
-        Returns:
-            Tuple[xr.DataArray, xr.DataArray]: Tuple containing effective
-                precipitation and infiltration losses.
-        """
-        # Pull matching params from lulc_params as defaults
-        lulc_based = {}
-        if hasattr(self, 'lulc_params'):
-            required = InfiltrationModel._REQUIRED_PARAMS.get(method, set())
-            for p in required:
-                if p in self.lulc_params.index and p not in kwargs:
-                    lulc_based[p] = self.lulc_params[p]
-
-        model = InfiltrationModel(method=method, **lulc_based, **kwargs)
-        model.infiltrate(pr)
-        return model.pr_eff, model.infr

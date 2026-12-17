@@ -20,7 +20,7 @@ from typing import Any, List
 _SUBMODULES = {
     # Model components
     'basin', 'landcover', 'geomorphology', 'meteo', 'loss', 'transform',
-    'routing', 'gis',
+    'baseflow', 'routing', 'gis',
     # Utilities
     'data', 'utils', 'web', 'global_vars', 'graphical',
 }

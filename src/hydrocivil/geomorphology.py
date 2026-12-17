@@ -86,7 +86,7 @@ def terrain_exposure(aspect: xr.DataArray,
 
 
 def tc_SCS(mriverlen: float, meanslope: float,
-           cn: float, cn2: float = None, **kwargs: Any) -> float:
+           cn: float, **kwargs: Any) -> float:
     """
     USA Soil Conservation Service (SCS) method.
     Valid for rural basins ¿?.
@@ -102,16 +102,13 @@ def tc_SCS(mriverlen: float, meanslope: float,
     Args:
         mriverlen (float): Main river length in (km)
         meanslope (float): Mean slope in m/m
-        cn (float): Basin curve number (dimensionless)
-        cn2 (float, optional): Basin curve number for AMC II. If given it is
-            used instead of cn.
+        cn (float): Basin curve number for normal antecedent moisture
+            (AMC II), used as a retardance factor (dimensionless)
         **kwargs do nothing
 
     Returns:
         Tc (float): Concentration time (minutes)
     """
-    if cn2 is not None:
-        cn = cn2
     mriverlen_ft = 3280.84*mriverlen
     potentialstorage_inch = SCS_MaximumRetention(cn, cfactor=1)
     slope_perc = meanslope*100

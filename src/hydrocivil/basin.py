@@ -26,7 +26,6 @@ from .gis.raster import polygonize, rasterize, process_gdaldem
 from .gis.raster import sharegrids, raster_distribution, raster_cross_section
 from .gis.vector import clip_vector
 from .gis.rivers import get_main_river
-from .transform.unithydrograph import LumpedUnitHydrograph as SUH
 from .geomorphology import basin_outlet, terrain_exposure
 from .global_vars import GDAL_EXCEPTIONS
 from .landcover import LandSurface
@@ -236,7 +235,6 @@ class RiverBasin(Terrain, LandSurface):
                  fid: str | int | float = None,
                  rivers: gpd.GeoSeries | gpd.GeoDataFrame = gpd.GeoDataFrame(),
                  match_kwargs: dict = None,
-                 amc: str = 'II',
                  **kwargs) -> None:
         """
         Initialize RiverBasin with at least a basin polygon and a DEM.
@@ -252,12 +250,20 @@ class RiverBasin(Terrain, LandSurface):
             rivers (gpd.GeoSeries | gpd.GeoDataFrame, optional): River network
                 segments. Defaults to empty GeoDataFrame.
             match_kwargs (dict, optional): Extra arguments for grid matching.
-            amc (str, optional): Antecedent moisture condition used to adjust
-                the curve number ('cn' variable of lulc, taken as AMC II).
-                Options: 'dry'|'I', 'normal'|'II', 'wet'|'III'.
-                Defaults to 'II'.
             **kwargs: Additional keyword arguments.
+
+        The basin is characterized with compute_params(). Hydrological
+        methods are attached afterwards (as in HEC-HMS) and run with run():
+
+            basin.loss = hydrocivil.loss.SCS(amc='III')
+            basin.transform = hydrocivil.transform.SCS()
+            basin.baseflow = hydrocivil.baseflow.Constant(1.5)  # optional
+            results = basin.run(storm)
         """
+        if 'amc' in kwargs:
+            raise TypeError('RiverBasin(amc=...) was removed in hydrocivil '
+                            '2.0: the antecedent moisture condition belongs '
+                            "to the loss method, e.g. loss.SCS(amc='III')")
         # Init basin feature ID
         if fid is not None:
             self.fid = fid
@@ -265,7 +271,6 @@ class RiverBasin(Terrain, LandSurface):
             self.fid = 'Basin_'+f'{np.random.randint(1e6)}'.zfill(6)
 
         # Init parent constructor
-        self.amc = amc
         Terrain.__init__(self, dem=dem, **kwargs)
         if lulc is not None:
             LandSurface.__init__(self, lulc=lulc)
@@ -286,6 +291,70 @@ class RiverBasin(Terrain, LandSurface):
         self.lulc_params = pd.DataFrame([], index=[self.fid])
         self.flow_params = pd.DataFrame([], index=[self.fid])
         self.geoparams = pd.DataFrame([], columns=[self.fid])
+
+        # Hydrological methods (see run)
+        self._loss = None
+        self._transform = None
+        self._baseflow = None
+
+    # ------------------------- hydrological methods ------------------------- #
+    @property
+    def loss(self):
+        """Loss method (hydrocivil.loss.*), e.g. loss.SCS(amc='II')."""
+        return self._loss
+
+    @loss.setter
+    def loss(self, method):
+        from .loss.base import LossMethod
+        if method is not None and not isinstance(method, LossMethod):
+            raise TypeError('basin.loss must be a hydrocivil.loss method, '
+                            f'got {type(method).__name__}')
+        self._loss = method
+
+    @property
+    def transform(self):
+        """Transform method (hydrocivil.transform.*), e.g. SCS()."""
+        return self._transform
+
+    @transform.setter
+    def transform(self, method):
+        from .transform.base import TransformMethod
+        if method is not None and not isinstance(method, TransformMethod):
+            raise TypeError('basin.transform must be a hydrocivil.transform '
+                            f'method, got {type(method).__name__}')
+        self._transform = method
+
+    @property
+    def baseflow(self):
+        """Baseflow method (hydrocivil.baseflow.*). None means no baseflow."""
+        return self._baseflow
+
+    @baseflow.setter
+    def baseflow(self, method):
+        from .baseflow import BaseflowMethod
+        if method is not None and not isinstance(method, BaseflowMethod):
+            raise TypeError('basin.baseflow must be a hydrocivil.baseflow '
+                            f'method, got {type(method).__name__}')
+        self._baseflow = method
+
+    def get_parameter(self, name: str) -> Any:
+        """
+        Value of a basin parameter.
+
+        Raises:
+            KeyError: If the parameter is not available.
+        """
+        if name not in self.geoparams.index:
+            raise KeyError(f"Basin parameter '{name}' not available. Run "
+                           'compute_params() or set it with set_parameter().')
+        value = self.geoparams.loc[name, self.fid]
+        if pd.isna(value):
+            raise KeyError(f"Basin parameter '{name}' is undefined (NaN)")
+        return value
+
+    def parameters(self) -> pd.Series:
+        """Basin parameters as a pandas Series."""
+        return self.geoparams[self.fid].copy()
 
     def copy(self) -> Type['RiverBasin']:
         """
@@ -411,7 +480,6 @@ class RiverBasin(Terrain, LandSurface):
         values in the parameters table. 
         """
         if self.lulc is not None:
-            kwargs.setdefault('amc', self.amc)
             super()._process_lulc(**kwargs)
             self.lulc_params.name = self.fid
             self.set_parameter(self.lulc_params.index.to_list(),
@@ -541,7 +609,6 @@ class RiverBasin(Terrain, LandSurface):
 
         basin_kwargs = {
             'fid': self.fid,
-            'amc': self.amc,
             'basin': self.mask_vector,
             'dem': self.dem.where(self.mask_raster),
         }
@@ -553,6 +620,8 @@ class RiverBasin(Terrain, LandSurface):
                 ['LineString', 'MultiLineString'])]
             basin_kwargs['rivers'] = nrivers
         nwshed = RiverBasin(**basin_kwargs)
+        nwshed.loss, nwshed.transform = self.loss, self.transform
+        nwshed.baseflow = self.baseflow
         nwshed.compute_params(**kwargs)
         if hard:
             self.__dict__.update(nwshed.__dict__)
@@ -612,42 +681,62 @@ class RiverBasin(Terrain, LandSurface):
             # Clip and save
             self.clip(nshp, **kwargs)
 
-    def SynthUnitHydro(self, method: str, **kwargs: Any):
+    def run(self, storm: Any) -> xr.Dataset:
         """
-        Compute synthetic unit hydrograph for the basin.
-
-        This method creates and computes a synthetic unit hydrograph based
-        on basin parameters. For Chilean watersheds, special regional
-        parameters can be used if ChileParams = True.
+        Run the basin model (loss -> transform -> baseflow) for a storm.
 
         Args:
-            method (str): Type of synthetic unit hydrograph to use.
-                Options:
-                    - 'SCS': SCS dimensionless unit hydrograph
-                    - 'Gray': Gray's method
-                    - 'Linsley': Linsley method
-            ChileParams (bool): Whether to use Chile-specific regional
-                parameters. Only valid for 'Gray' and 'Linsley' methods.
-                Defaults to False.
-            **kwargs: Additional arguments passed to the unit hydrograph
-                computation method.
+            storm (RainStorm | xr.DataArray): Computed design storm, or a
+                precipitation rate (mm/hr) with a regular 'time' dimension in
+                hours starting at the storm onset (value NaN or 0 at t=0).
+                Extra dimensions (e.g. durations, return periods) are kept.
 
         Returns:
-            RiverBasin: Updated instance with computed unit hydrograph stored
-                in UnitHydro attribute.
-
-        Raises:
-            RuntimeError: If using Chilean parameters and basin centroid lies
-                outside valid geographical regions.
+            xr.Dataset: On the hydrograph time axis (longer than the storm):
+                pr, loss, pr_eff (mm/hr), q_direct, q_base, q (m3/s).
+                Attributes record the basin and the methods used.
         """
-        if 'mriverlen' not in self.geoparams.index:
-            text = 'Unit hydrograph models require basin flow parameters. '
-            text += 'Run compute_params() with a valid river network first or '
-            text += 'provide river parameters manually in geoparams attribute.'
-            raise RuntimeError(text)
-        uh = SUH(method, self.geoparams[self.fid])
-        uh = uh.compute(**kwargs)
-        self.UnitHydro = uh
+        if self.loss is None or self.transform is None:
+            raise RuntimeError(
+                'Set the basin methods before run(), e.g. '
+                'basin.loss = hydrocivil.loss.SCS(); '
+                'basin.transform = hydrocivil.transform.SCS()')
+        pr = getattr(storm, 'pr', storm)
+        if not isinstance(pr, xr.DataArray):
+            raise TypeError('storm must be a computed RainStorm or an '
+                            'xr.DataArray of precipitation rate (mm/hr)')
+        pr = pr.copy()
+        pr.attrs.setdefault('units', 'mm/hr')
+
+        pr_eff, loss = self.loss.compute(pr, basin=self)
+        q_direct = self.transform.compute(pr_eff, basin=self)
+        time = q_direct['time']
+
+        def extend(da):
+            # after the storm the rates are zero (t=0 stays undefined)
+            da = da.reindex(time=time)
+            return da.where(time <= pr['time'].max(), 0.0)
+
+        if self.baseflow is None:
+            from .baseflow import Constant
+            q_base = Constant(0).compute(time, basin=self)
+        else:
+            q_base = self.baseflow.compute(time, basin=self)
+        q = (q_direct + q_base).rename('q')
+        q.attrs = {'standard_name': 'streamflow', 'units': 'm3/s'}
+
+        out = xr.Dataset({'pr': extend(pr), 'loss': extend(loss),
+                          'pr_eff': extend(pr_eff), 'q_direct': q_direct,
+                          'q_base': q_base, 'q': q})
+        out = out.transpose('time', ...)
+        out['pr'].attrs = {'standard_name': 'precipitation rate',
+                           'units': 'mm/hr'}
+        out['time'].attrs = {'standard_name': 'time', 'units': 'hr'}
+        out.attrs = {'basin': str(self.fid),
+                     'loss': repr(self.loss),
+                     'transform': repr(self.transform),
+                     'baseflow': repr(self.baseflow)}
+        return out
 
     def plot(self, show_rivers=False, show_mriver=True,
              figsize=(8, 8), cbar_kwargs={'label': 'Elevation (m)'},

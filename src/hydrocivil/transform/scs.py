@@ -9,6 +9,8 @@ from math import gamma
 from scipy.interpolate import interp1d
 from typing import Tuple
 
+from .base import TransformMethod
+
 
 def SUH_SCS(area: float, tc: float, tstep: float, prf: float = 484,
             threshold: float = 1e-10,
@@ -160,3 +162,23 @@ def tstep_correction(tstep: float, tp: float) -> float:
     else:
         tp = tp+0.25*(tstep-tu)
         return tstep, tp
+
+
+class SCS(TransformMethod):
+    """
+    SCS dimensionless unit hydrograph transform.
+
+    Args:
+        tc (float, optional): Concentration time (hours). If None it is taken
+            from the basin parameter 'tc' or computed with tc_formula.
+        tc_formula (str, optional): Concentration time formula ('SCS',
+            'Kirpich', 'California', 'Giandotti', 'Spain', ...). Defaults to
+            'SCS' (NEH 630 lag formula, with the AMC II curve number).
+        prf (float, optional): Peak rate factor. Defaults to 484.
+    """
+    method = 'SCS'
+    parameters = ('tc', 'tc_formula', 'prf')
+
+    def __init__(self, tc: float = None, tc_formula: str = 'SCS',
+                 prf: float = None) -> None:
+        super().__init__(tc=tc, tc_formula=tc_formula, prf=prf)

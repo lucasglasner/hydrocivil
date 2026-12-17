@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from helpers import DATA_DIR, EXAMPLE_KINDS
+from hydrocivil import RiverBasin
 from make_baselines import UH_METHODS, build_basin
 
 pytestmark = pytest.mark.slow
@@ -58,12 +59,12 @@ def test_unithydrograph_regression(basin, method):
                      & (table['method'] == method)]
     if expected.empty:
         pytest.skip(f'{method} not valid for {basin.fid}')
-    basin.SynthUnitHydro(method, timestep=0.5, **UH_METHODS[method])
-    result = basin.UnitHydro.params
+    uh = UH_METHODS[method]().unit_hydrograph(basin, 0.5)
+    result = uh.params
     for _, row in expected.iterrows():
         assert result[row['param']] == pytest.approx(row['value'], rel=1e-6)
     # a unit hydrograph must hold 1 mm of runoff over the basin area
-    uh = basin.UnitHydro.unithydro
+    uh = uh.unithydro
     volume = np.trapezoid(uh.values, uh.index.values * 3600)
     area = basin.geoparams.loc['area', basin.fid]
     assert volume / area / 1e3 == pytest.approx(1, rel=1e-3)
@@ -76,34 +77,92 @@ def test_compute_params_accepts_geography_kwargs(basin):
             >= basin.geoparams.loc['perimeter', basin.fid])
 
 
-def test_amc_is_applied_once(basin):
-    # build_basin uses amc='wet' (AMC III)
+def test_curve_number_conditions(basin):
+    # cn is the input map (AMC II); cn1 / cn3 are corrected cell by cell
     params = basin.geoparams[basin.fid]
-    assert params['cn'] == pytest.approx(params['cn3'])
+    assert params['cn1'] < params['cn'] < params['cn3']
+    assert 'cn2' not in params.index
     wshed = basin.copy()
-    wshed.compute_params()
+    wshed.compute_params()  # processing again changes nothing
     assert wshed.geoparams.loc['cn', basin.fid] == pytest.approx(params['cn'])
+    assert wshed.geoparams.loc['cn3', basin.fid] == \
+        pytest.approx(params['cn3'])
+
+
+def test_amc_argument_removed(basin):
+    with pytest.raises(TypeError, match='loss.SCS'):
+        RiverBasin(basin=basin.basin, dem=basin.dem, amc='III')
+
+
+@pytest.mark.parametrize('amc, key', [('I', 'cn1'), ('dry', 'cn1'),
+                                      ('II', 'cn'), ('III', 'cn3'),
+                                      ('wet', 'cn3')])
+def test_scs_loss_takes_curve_number_from_basin(basin, amc, key):
+    from hydrocivil import loss
+    params = loss.SCS(amc=amc).resolve(basin)
+    assert params['cn'] == basin.get_parameter(key)
+    # an explicit curve number (AMC II) is corrected for the condition
+    explicit = loss.SCS(cn=70, amc=amc).resolve(basin)['cn']
+    assert explicit == pytest.approx(loss.cn_correction(70, amc))
 
 
 # ------------------------- rainfall-runoff workflow ------------------------- #
 @pytest.mark.needs_lapack
 @pytest.mark.parametrize('timestep', [1, 0.5, 0.25])
-def test_hydrograph_volume_equals_effective_rain(basin, timestep):
-    from hydrocivil import RainStorm
+def test_run_volume_equals_effective_rain(basin, timestep):
+    from hydrocivil import RainStorm, loss, transform
     storm = RainStorm('SCS_I24', timestep=timestep, rain24=100).fit()
     storm.compute(24)
-    pr_eff, infr = basin.infiltrate(pr=storm.pr, method='SCS')
+    wshed = basin.copy()
+    wshed.loss = loss.SCS(amc='III')
+    wshed.transform = transform.SCS()
+    out = wshed.run(storm)
+    assert set(out.data_vars) == {'pr', 'loss', 'pr_eff', 'q_direct',
+                                  'q_base', 'q'}
     # t=0 stays undefined and rain = effective rain + losses
-    assert bool(pr_eff.isel(time=0).isnull())
-    np.testing.assert_allclose((pr_eff + infr).isel(time=slice(1, None)),
-                               storm.pr.isel(time=slice(1, None)))
-    basin.SynthUnitHydro('SCS', timestep=timestep)
-    q = basin.UnitHydro.convolve(pr_eff)
-    area = basin.geoparams.loc['area', basin.fid]
-    volume = np.trapezoid(q.values, q.time.values * 3600) / area / 1e3
-    assert volume == pytest.approx(float((pr_eff * timestep).sum()),
+    assert bool(out.pr_eff.isel(time=0).isnull())
+    rest = out.isel(time=slice(1, None))
+    np.testing.assert_allclose(rest.pr_eff + rest.loss, rest.pr)
+    np.testing.assert_allclose(
+        out.pr.sel(time=storm.pr.time).isel(time=slice(1, None)),
+        storm.pr.isel(time=slice(1, None)))
+    area = wshed.get_parameter('area')
+    volume = np.trapezoid(out.q.values, out.time.values * 3600) / area / 1e3
+    assert volume == pytest.approx(float((out.pr_eff * timestep).sum()),
                                    rel=1e-6)
-    assert float(q.time[0]) == 0
+    assert float(out.time[0]) == 0
+    assert 'SCS' in out.attrs['loss'] and "amc='III'" in out.attrs['loss']
+
+
+@pytest.mark.needs_lapack
+def test_run_with_baseflow_and_ndim_storm(basin):
+    from hydrocivil import RainStorm, loss, transform, baseflow
+    storm = RainStorm('SCS_II24', timestep=0.5, rain24=[50, 100]).fit()
+    storm.compute([6, 24])
+    wshed = basin.copy()
+    wshed.loss = loss.SCS()
+    wshed.transform = transform.Clark(X=0.5)
+    wshed.baseflow = baseflow.Constant(2.0)
+    out = wshed.run(storm)
+    extra = set(storm.pr.dims) - {'time'}
+    assert extra and extra <= set(out.q.dims)
+    np.testing.assert_allclose(out.q - out.q_direct, 2.0)
+    # more rain -> more runoff
+    assert float(out.q.max()) > 2.0
+
+
+def test_run_requires_methods(basin):
+    with pytest.raises(RuntimeError, match='basin.loss'):
+        basin.copy().run(None)
+
+
+def test_methods_type_checked(basin):
+    from hydrocivil import loss
+    wshed = basin.copy()
+    with pytest.raises(TypeError):
+        wshed.transform = loss.SCS()
+    with pytest.raises(TypeError):
+        wshed.loss = 'SCS'
 
 
 def test_equivalent_curvenumber(basin):

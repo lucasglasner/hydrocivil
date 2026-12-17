@@ -7,6 +7,8 @@ import xarray as xr
 from dataclasses import dataclass
 from numpy.typing import ArrayLike
 
+from .base import LossMethod
+
 
 @dataclass
 class PhilipParams:
@@ -60,3 +62,21 @@ def Philip_EffectiveRainfall(pr: float, duration: float, S: float, K: float
     F = Philip_Abstractions(pr, duration, S, K)
     pr_eff = pr - F
     return pr_eff
+
+
+class Philip(LossMethod):
+    """
+    Philip infiltration loss method.
+    Parameters left as None are taken from the basin parameters with the
+    same name (e.g. the mean of a land cover raster).
+
+    Args:
+        S (float): Sorptivity (mm/hr^0.5).
+        K (float): Saturated hydraulic conductivity (mm/hr).
+    """
+    method = 'Philip'
+    parameters = ('S', 'K')
+    required = ('S', 'K')
+
+    def __init__(self, S: float = None, K: float = None) -> None:
+        super().__init__(S=S, K=K)

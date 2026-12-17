@@ -7,6 +7,8 @@ import pandas as pd
 from scipy.interpolate import interp1d
 from typing import Tuple
 
+from .base import TransformMethod
+
 
 def SUH_Linsley(area: float, mriverlen: float, out2centroidlen: float,
                 meanslope: float,
@@ -98,3 +100,36 @@ def SUH_Linsley(area: float, mriverlen: float, out2centroidlen: float,
                                       'C_b', 'n_b'])
     uh.name, params.name = 'Linsley_m3 s-1 mm-1', 'Params_Linsley'
     return uh*area/1e3, params
+
+
+class Linsley(TransformMethod):
+    """
+    Linsley synthetic unit hydrograph transform.
+
+    Args:
+        dga (bool, optional): Use the regional coefficients calibrated for
+            Chile (DGA, Arteaga & Benitez). Defaults to False.
+        zone (str, optional): DGA zone ('I', 'II', 'III', 'IV'). If None and
+            dga is True, the zone is found from the basin centroid.
+        C_t, n_t, C_p, n_p, C_b, n_b (float, optional): Linsley coefficients.
+            Required when dga is False.
+    """
+    method = 'Linsley'
+    parameters = ('dga', 'zone', 'C_t', 'n_t', 'C_p', 'n_p', 'C_b', 'n_b')
+    _coefs = ('C_t', 'n_t', 'C_p', 'n_p', 'C_b', 'n_b')
+
+    def __init__(self, dga: bool = False, zone: str = None, **coefs: float
+                 ) -> None:
+        super().__init__(dga=dga, zone=zone, **coefs)
+        missing = [c for c in self._coefs if c not in self.params]
+        if not dga and missing:
+            raise ValueError(f'Linsley needs dga=True or the coefficients '
+                             f'{missing}')
+
+    def _uh_kwargs(self) -> dict:
+        kwargs = {k: v for k, v in self.params.items()
+                  if k not in ('dga', 'zone')}
+        if self.params.get('dga'):
+            kwargs = {'DGAChileParams': True,
+                      'DGAChileZone': self.params.get('zone')}
+        return kwargs

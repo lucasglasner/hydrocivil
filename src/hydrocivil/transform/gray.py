@@ -8,6 +8,8 @@ from math import gamma
 from scipy.interpolate import interp1d
 from typing import Tuple
 
+from .base import TransformMethod
+
 
 def SUH_Gray(area: float, mriverlen: float, meanslope: float,
              a: float, b: float,
@@ -94,3 +96,28 @@ def SUH_Gray(area: float, mriverlen: float, meanslope: float,
                                       'y', 'a', 'b'])
     uh.name, params.name = 'Gray_m3 s-1 mm-1', 'Params_Gray'
     return uh, params
+
+
+class Gray(TransformMethod):
+    """
+    Gray synthetic unit hydrograph transform.
+
+    Args:
+        dga (bool, optional): Use the regional coefficients calibrated for
+            Chile (DGA). Defaults to False.
+        a, b (float, optional): Gray coefficients. Required when dga is
+            False.
+    """
+    method = 'Gray'
+    parameters = ('dga', 'a', 'b')
+
+    def __init__(self, dga: bool = False, a: float = None, b: float = None
+                 ) -> None:
+        if not dga and (a is None or b is None):
+            raise ValueError('Gray needs dga=True or the coefficients a, b')
+        super().__init__(dga=dga, a=a, b=b)
+
+    def _uh_kwargs(self) -> dict:
+        if self.params.get('dga'):
+            return {'DGAChileParams': True}
+        return {'a': self.params['a'], 'b': self.params['b']}

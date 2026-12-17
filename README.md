@@ -33,7 +33,7 @@ conda env update --file hydrocivil.yml --prune
 ## Example Use
 
 ```python
-from hydrocivil import RainStorm, RiverBasin
+from hydrocivil import RainStorm, RiverBasin, loss, transform
 from hydrocivil.data import load_example_data
 import matplotlib.pyplot as plt
 ```
@@ -50,7 +50,7 @@ import matplotlib.pyplot as plt
 basin, rnetwork, dem, cn = load_example_data()
 
 # Create RiverBasin object and compute properties
-wshed = RiverBasin(fid='Example', basin=basin, dem=dem, rivers=rnetwork, lulc=cn, amc='wet')
+wshed = RiverBasin(fid='Example', basin=basin, dem=dem, rivers=rnetwork, lulc=cn)
 wshed.compute_params()  # <- compute geomorphological parameters (SI units)
 wshed.plot() # Check results (e.g basin polygon, identified main river, etc)
 ```
@@ -66,11 +66,7 @@ wshed.plot() # Check results (e.g basin polygon, identified main river, etc)
 storm = RainStorm('SCS_I24', timestep=0.5, rain24=100)
 storm.fit(ref_pgauge='Grunsky')
 storm.compute(target_duration=24)
-# Use SCS method for abstractions with the watershed average curve number
-pr_eff, infr = wshed.infiltrate(pr = storm.pr, method = 'SCS')
-
 storm.pr.to_series().plot(kind='bar', width=1, ec='k')
-infr.to_series().plot(kind='bar', width=1, color='tab:purple', ec='k')
 ```
 
     <Axes: >
@@ -79,12 +75,17 @@ infr.to_series().plot(kind='bar', width=1, color='tab:purple', ec='k')
 
 #### Estimate the basin response (flood hydrograph)
 
-```python
-# Compute the basin SCS unit hydrograph for the storm (UH related to the storm timestep)
-wshed.SynthUnitHydro(method='SCS', timestep=storm.timestep) # By default this uses the 484 SCS unit hydrograph and SCS lagtime formula. 
+As in HEC-HMS, the basin model is made of a loss method, a transform method
+and (optionally) a baseflow method attached to the basin:
 
-# Compute the flood hydrograph as the convolution of the effective precipitation depth with the unit hydrograph
-wshed.UnitHydro.convolve(pr_eff).plot()
+```python
+# SCS curve number losses with the basin mean curve number for wet conditions
+wshed.loss = loss.SCS(amc='III')
+# SCS unit hydrograph (484 peak rate factor, SCS lag formula)
+wshed.transform = transform.SCS()
+
+results = wshed.run(storm)  # xr.Dataset: pr, loss, pr_eff, q_direct, q_base, q
+results.q.plot()
 ```
 
     <Axes: >

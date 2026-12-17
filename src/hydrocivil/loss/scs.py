@@ -7,6 +7,8 @@ import xarray as xr
 from dataclasses import dataclass
 from numpy.typing import ArrayLike
 
+from .base import LossMethod
+
 
 @dataclass
 class SCSParams:
@@ -171,3 +173,50 @@ def SCS_Abstractions(pr: int | float | ArrayLike,
     pr_eff = SCS_EffectiveRainfall(pr, cn, r=r, **kwargs)
     losses = pr - pr_eff
     return float(losses) if losses.ndim == 0 else losses
+
+
+_AMC_ALIASES = {'I': 'I', 'dry': 'I', 'II': 'II', 'normal': 'II',
+                'III': 'III', 'wet': 'III'}
+# Basin parameter holding the (cell by cell corrected) mean curve number
+_AMC_BASIN_PARAM = {'I': 'cn1', 'II': 'cn', 'III': 'cn3'}
+
+
+class SCS(LossMethod):
+    """
+    SCS curve number loss method.
+
+    Args:
+        cn (float, optional): Curve number for normal antecedent moisture
+            (AMC II). If None, the basin mean curve number is used.
+        amc (str, optional): Antecedent moisture condition: 'I'|'dry',
+            'II'|'normal' or 'III'|'wet'. Defaults to 'II'. With a basin
+            curve number map the correction is applied cell by cell before
+            averaging (basin parameters cn1 / cn / cn3).
+        r (float, optional): Initial abstraction ratio Ia/S. Defaults to 0.2.
+    """
+    method = 'SCS'
+    parameters = ('cn', 'amc', 'r')
+    required = ('cn',)
+
+    def __init__(self, cn: float = None, amc: str = 'II',
+                 r: float = None) -> None:
+        if amc not in _AMC_ALIASES:
+            raise ValueError(f"amc='{amc}': unknown antecedent moisture "
+                             f"condition. Options: {list(_AMC_ALIASES)}")
+        super().__init__(cn=cn, amc=amc, r=r)
+
+    def resolve(self, basin=None) -> dict:
+        amc = _AMC_ALIASES[self.params['amc']]
+        params = {k: v for k, v in self.params.items() if k != 'amc'}
+        if 'cn' in params:
+            params['cn'] = cn_correction(params['cn'], amc)
+        else:
+            cn = self._from_basin(_AMC_BASIN_PARAM[amc], basin)
+            if cn is None:  # no curve number map: correct the mean value
+                cn = self._from_basin('cn', basin)
+                cn = None if cn is None else cn_correction(cn, amc)
+            if cn is None:
+                raise ValueError('SCS: missing curve number. Give cn or a '
+                                 "basin with a 'cn' parameter.")
+            params['cn'] = cn
+        return params

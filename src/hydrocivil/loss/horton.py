@@ -7,6 +7,8 @@ import xarray as xr
 from dataclasses import dataclass
 from numpy.typing import ArrayLike
 
+from .base import LossMethod
+
 
 @dataclass
 class HortonParams:
@@ -77,3 +79,23 @@ def Horton_EffectiveRainfall(pr: float, duration: float, f0: float, fc: float,
     F = Horton_Abstractions(pr, duration, f0, fc, k)
     pr_eff = pr - F
     return pr_eff
+
+
+class Horton(LossMethod):
+    """
+    Horton infiltration loss method.
+    Parameters left as None are taken from the basin parameters with the
+    same name (e.g. the mean of a land cover raster).
+
+    Args:
+        f0 (float): Initial infiltration rate (mm/hr).
+        fc (float): Final infiltration rate (mm/hr).
+        k (float): Decay coefficient (1/hr).
+    """
+    method = 'Horton'
+    parameters = ('f0', 'fc', 'k')
+    required = ('f0', 'fc', 'k')
+
+    def __init__(self, f0: float = None, fc: float = None,
+                 k: float = None) -> None:
+        super().__init__(f0=f0, fc=fc, k=k)

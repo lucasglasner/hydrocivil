@@ -7,6 +7,8 @@ import pandas as pd
 from scipy.interpolate import interp1d
 from typing import Tuple
 
+from .base import TransformMethod
+
 
 def SUH_Clark(area: float, tc: float, tstep: float,
               R: float = None, X: float = None,
@@ -128,3 +130,31 @@ def SUH_Clark(area: float, tc: float, tstep: float,
     params = pd.Series(params, index=['qpeak', 'tpeak', 'tc', 'R'])
     uh.name, params.name = 'Clark_m3 s-1 mm-1', 'Params_Clark'
     return uh, params
+
+
+class Clark(TransformMethod):
+    """
+    Clark unit hydrograph transform (time-area curve routed through a linear
+    reservoir).
+
+    Args:
+        R (float, optional): Storage coefficient (hours).
+        X (float, optional): Ratio R / (tc + R), between 0 and 1. Used when
+            R is not given. One of R or X is required: there is no default
+            because the storage coefficient depends strongly on the basin.
+        tc (float, optional): Concentration time (hours). If None it is taken
+            from the basin parameter 'tc' or computed with tc_formula.
+        tc_formula (str, optional): Concentration time formula. Defaults to
+            'SCS'.
+    """
+    method = 'Clark'
+    parameters = ('R', 'X', 'tc', 'tc_formula')
+
+    def __init__(self, R: float = None, X: float = None, tc: float = None,
+                 tc_formula: str = 'SCS') -> None:
+        if R is None and X is None:
+            raise ValueError('Clark needs the storage coefficient R (hours) '
+                             'or X = R / (tc + R).')
+        if X is not None and not 0 < X < 1:
+            raise ValueError('X must be between 0 and 1')
+        super().__init__(R=R, X=X, tc=tc, tc_formula=tc_formula)

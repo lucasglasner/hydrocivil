@@ -18,17 +18,22 @@ sys.path.insert(0, str(Path(__file__).parent))
 warnings.filterwarnings('ignore')
 
 from helpers import DATA_DIR, EXAMPLE_KINDS, lapack_works  # noqa: E402
-from hydrocivil import RiverBasin  # noqa: E402
+from hydrocivil import RiverBasin, transform  # noqa: E402
 from hydrocivil.data import load_example_data  # noqa: E402
 
-UH_METHODS = {'SCS': {}, 'Clark': {'X': 0.5}, 'Linsley': {'DGAChileParams': True},
-              'Gray': {'DGAChileParams': True}}
+# Transform methods covered by the unit hydrograph baseline
+UH_METHODS = {
+    'SCS': lambda: transform.SCS(),
+    'Clark': lambda: transform.Clark(X=0.5),
+    'Linsley': lambda: transform.Linsley(dga=True),
+    'Gray': lambda: transform.Gray(dga=True),
+}
 
 
 def build_basin(kind: str) -> RiverBasin:
     basin, rivers, dem, cn = load_example_data(kind)
     wshed = RiverBasin(fid=kind, basin=basin, dem=dem, rivers=rivers,
-                       lulc=cn, amc='wet')
+                       lulc=cn)
     wshed.compute_params()
     return wshed
 
@@ -45,10 +50,9 @@ def main():
         snow[kind] = snowy.geoparams[kind]
 
         if lapack_works():
-            for method, kwargs in UH_METHODS.items():
+            for method, make in UH_METHODS.items():
                 try:
-                    wshed.SynthUnitHydro(method, timestep=0.5, **kwargs)
-                    params = wshed.UnitHydro.params
+                    params = make().unit_hydrograph(wshed, 0.5).params
                     for key, val in params.items():
                         uh[(kind, method, key)] = val
                 except Exception as e:  # outside the method's domain

@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from numpy.typing import ArrayLike
 from scipy.optimize import root_scalar
 
+from .base import LossMethod
+
 
 def effective_saturation(theta: float, theta_r: float, theta_s: float) -> float:
     """
@@ -161,3 +163,24 @@ def GreenAmpt_EffectiveRainfall(pr: float, duration: float, K: float, p: float,
     F = GreenAmpt_Abstractions(pr, duration, K, p, theta, psi, h0)
     pr_eff = pr - F
     return pr_eff
+
+
+class GreenAmpt(LossMethod):
+    """
+    Green-Ampt infiltration loss method.
+    Parameters left as None are taken from the basin parameters with the
+    same name (e.g. the mean of a land cover raster).
+
+    Args:
+        K (float): Saturated hydraulic conductivity (mm/hr).
+        p (float): Soil porosity (-).
+        theta_s (float): Initial soil moisture (-).
+        psi (float): Wetting front suction (mm).
+    """
+    method = 'GreenAmpt'
+    parameters = ('K', 'p', 'theta_s', 'psi')
+    required = ('K', 'p', 'theta_s', 'psi')
+
+    def __init__(self, K: float = None, p: float = None,
+                 theta_s: float = None, psi: float = None) -> None:
+        super().__init__(K=K, p=p, theta_s=theta_s, psi=psi)
