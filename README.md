@@ -92,6 +92,14 @@ results.q.plot()
 
 Other methods: `loss.Horton(f0, fc, k)`, `loss.Philip(S, K)`, `loss.GreenAmpt(K, p, theta_s, psi)`, `transform.Clark(R=... or X=...)`, `transform.Linsley(dga=True)`, `transform.Gray(dga=True)`, `baseflow.Recession(q0, k)`. Parameters not given to a method are taken from the basin parameters.
 
+## Example notebooks
+
+The [examples](examples/) folder has executed notebooks (in Spanish) that walk through the package:
+
+- [01_caracterizacion_cuencas](examples/01_caracterizacion_cuencas.ipynb): basin parameters, DEM derived river network, several basins, snow limit.
+- [02_tormentas_diseno](examples/02_tormentas_diseno.ipynb): design storms, storm types and N-dimensional storms.
+- [03_modelo_cuenca](examples/03_modelo_cuenca.ipynb): loss, transform and baseflow methods, `run`, comparison of unit hydrographs and loss methods.
+
 ## Command line interface
 
 The same workflow is available from the terminal (`hydrocivil` or `python -m hydrocivil`):
