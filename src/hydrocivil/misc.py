@@ -12,13 +12,10 @@ import pandas as pd
 import numpy as np
 
 import geopandas as gpd
-import rioxarray as rxr
 import xarray as xr
 import warnings
 
 from osgeo import gdal, gdal_array
-from rasterio.features import shapes
-from rasterio.features import rasterize as riorasterize
 from shapely.geometry import shape, Point, Polygon, MultiPolygon
 from shapely import get_coordinates
 from scipy.interpolate import interp1d
@@ -209,6 +206,8 @@ def rasterize(vector: gpd.GeoDataFrame, raster: xr.DataArray, **kwargs
     Returns:
         (xarray.DataArray): Rasterized vector layer as a boolean xarray.
     """
+    import rioxarray  # noqa: F401  (lazy: registers the .rio accessor)
+    from rasterio.features import rasterize as riorasterize
     mask_array = riorasterize(
         [(geom, 1) for geom in vector.geometry],
         out_shape=raster.shape,
@@ -238,6 +237,8 @@ def polygonize(da: xr.DataArray, filter_areas: float = 0) -> gpd.GeoDataFrame:
     Returns:
         (geopandas.GeoDataFrame): polygonized boolean raster
     """
+    import rioxarray  # noqa: F401  (lazy: registers the .rio accessor)
+    from rasterio.features import shapes
     da = da.astype("int32")
     polygons = []
     for s, v in shapes(da, transform=da.rio.transform()):
@@ -299,6 +300,7 @@ def xarray2gdal(da: xr.DataArray) -> gdal.Dataset:
     Returns:
         (osgeo.gdal.Dataset): GDAL in-memory dataset
     """
+    import rioxarray  # noqa: F401  (lazy: registers the .rio accessor)
     # Get the data and metadata
     data = da.values
     meta = da.rio.crs.to_wkt()
@@ -354,9 +356,11 @@ def gdal2xarray(gdal_ds: gdal.Dataset) -> xr.DataArray:
     Returns:
         (xarray.DataArray): Output xarray data array.
     """
+    import rioxarray  # noqa: F401  (lazy: registers the .rio accessor)
+    from affine import Affine
     # Get data and metadata
     data = gdal_ds.GetRasterBand(1).ReadAsArray()
-    transform = rxr.raster_dataset.Affine(*gdal_ds.GetGeoTransform())
+    transform = Affine(*gdal_ds.GetGeoTransform())
     crs = gdal_ds.GetProjection()
     nodata = gdal_ds.GetRasterBand(1).GetNoDataValue()
 

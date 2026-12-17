@@ -13,7 +13,6 @@ import pandas as pd
 import xarray as xr
 import scipy.signal as sg
 import geopandas as gpd
-import matplotlib.pyplot as plt
 
 from math import gamma
 from typing import Any, Tuple, Type
@@ -22,7 +21,7 @@ from shapely.geometry import Point
 
 from .geomorphology import concentration_time
 from .global_vars import CHILE_UH_LINSLEYPARAMS, CHILE_UH_GRAYPARAMS
-from .global_vars import CHILE_UH_LINSLEYPOLYGONS, CHILE_UH_GRAYPOLYGONS
+from . import global_vars as _gv
 from .misc import obj2xarray
 
 
@@ -604,15 +603,15 @@ class LumpedUnitHydrograph():
                 x = self.geoparams['centroid_x']
                 y = self.geoparams['centroid_y']
                 centroid = gpd.GeoSeries(Point(x, y), crs=epsg_code)
-                centroid = centroid.repeat(len(CHILE_UH_LINSLEYPOLYGONS))
+                centroid = centroid.repeat(len(_gv.CHILE_UH_LINSLEYPOLYGONS))
                 centroid = centroid.reset_index(drop=True).to_crs('EPSG:4326')
-                mask = centroid.within(CHILE_UH_LINSLEYPOLYGONS.geometry)
+                mask = centroid.within(_gv.CHILE_UH_LINSLEYPOLYGONS.geometry)
                 if mask.sum() == 0:
                     text = 'Basin is outside the geographical limits'
                     text += ' allowed by the Chilean Linsley method.'
                     raise RuntimeError(text)
                 else:
-                    DGAChileZone = CHILE_UH_LINSLEYPOLYGONS[mask]
+                    DGAChileZone = _gv.CHILE_UH_LINSLEYPOLYGONS[mask]
                     DGAChileZone = DGAChileZone.zone.item()
 
             coefs = CHILE_UH_LINSLEYPARAMS[DGAChileZone]
@@ -640,9 +639,9 @@ class LumpedUnitHydrograph():
             x = self.geoparams['centroid_x']
             y = self.geoparams['centroid_y']
             centroid = gpd.GeoSeries(Point(x, y), crs=epsg_code)
-            centroid = centroid.repeat(len(CHILE_UH_GRAYPOLYGONS))
+            centroid = centroid.repeat(len(_gv.CHILE_UH_GRAYPOLYGONS))
             centroid = centroid.reset_index(drop=True).to_crs('EPSG:4326')
-            mask = centroid.within(CHILE_UH_GRAYPOLYGONS.geometry)
+            mask = centroid.within(_gv.CHILE_UH_GRAYPOLYGONS.geometry)
             if mask.sum() == 0:
                 text = 'Basin is outside the geographical limits'
                 text += ' allowed by the Chilean Gray method.'
@@ -820,7 +819,7 @@ class LumpedUnitHydrograph():
 
         return self
 
-    def plot(self, **kwargs: Any) -> Tuple[plt.figure, plt.axes]:
+    def plot(self, **kwargs: Any) -> Tuple['plt.Figure', 'plt.Axes']:
         """
         Simple accessor to plotting the unit hydrograph
         Args:
@@ -834,5 +833,6 @@ class LumpedUnitHydrograph():
         text = ' ; '.join(text)
         fig = self.unithydro.plot(xlabel='(hr)', ylabel='m3 s-1 mm-1',
                                   title=text, **kwargs)
+        import matplotlib.pyplot as plt
         ax = plt.gca()
         return (fig, ax)

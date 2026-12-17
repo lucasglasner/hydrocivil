@@ -11,39 +11,53 @@
 '''
 
 
-# Core functionality
-from . import (
-    channels,
-    geomorphology,
-    surface,
-    unithydrographs,
-    rain,
-    watersheds,
-    reservoirs,
-    wb_tools
-)
+import importlib
+from typing import Any, List
 
-# Utilities
-from . import (
-    misc,
-    web,
-)
+# Submodules and classes are imported lazily (PEP 562) so that
+# "import hydrocivil" is fast and heavy dependencies (rioxarray, scipy,
+# networkx, matplotlib, whitebox_workflows) load only when needed.
+_SUBMODULES = {
+    # Core functionality
+    'channels', 'geomorphology', 'surface', 'unithydrographs', 'rain',
+    'watersheds', 'reservoirs', 'wb_tools',
+    # Utilities
+    'misc', 'web', 'resources', 'global_vars', 'graphical',
+}
+
+_CLASSES = {
+    'Terrain': 'watersheds',
+    'RiverBasin': 'watersheds',
+    'RainStorm': 'rain',
+    'Reservoir': 'reservoirs',
+    'RiverReach': 'channels',
+    'LumpedUnitHydrograph': 'unithydrographs',
+    'LandSurface': 'surface',
+}
 
 
-# Direct class imports
-from .watersheds import RiverBasin, Terrain
-from .rain import RainStorm
-from .reservoirs import Reservoir
-from .channels import RiverReach
-from .unithydrographs import LumpedUnitHydrograph
-from .surface import LandSurface
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        module = importlib.import_module(f'.{name}', __name__)
+    elif name in _CLASSES:
+        module = importlib.import_module(f'.{_CLASSES[name]}', __name__)
+        module = getattr(module, name)
+    else:
+        raise AttributeError(
+            f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = module  # cache for next access
+    return module
+
+
+def __dir__() -> List[str]:
+    return sorted(list(globals()) + list(_SUBMODULES) + list(_CLASSES))
+
 
 __version__ = "1.2.0"
 __author__ = "Lucas Glasner"
 __email__ = "lgvivanco96@gmail.com"
 __license__ = "MIT"
 
-from typing import List
 __all__: List[str] = [
     'Terrain',
     'LandSurface',

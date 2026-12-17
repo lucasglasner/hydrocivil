@@ -16,7 +16,7 @@ import pandas as pd
 import geopandas as gpd
 from shapely.geometry import Point
 import xarray as xr
-import matplotlib.pyplot as plt
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 
 from typing import Any, Type, Tuple
 from osgeo import gdal
@@ -652,6 +652,7 @@ class RiverBasin(Terrain, LandSurface):
             raise RuntimeError('Geoparams are required for plotting. '
                                'Run compute_params() with a valid river network first or '
                                'provide river parameters manually in geoparams attribute.')
+        import matplotlib.pyplot as plt
         fig, ax = plt.subplots(figsize=figsize)
         self.basin.boundary.plot(ax=ax, edgecolor='k', zorder=2)
         ax.scatter(self.basin['outlet_x'], self.basin['outlet_y'],

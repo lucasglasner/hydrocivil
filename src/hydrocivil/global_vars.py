@@ -8,8 +8,9 @@
 '''
 
 import os
+import importlib.util
+from functools import cache
 import pandas as pd
-import geopandas as gpd
 
 # ----------------------------------- PATHS ---------------------------------- #
 ROOT_FOLDER = os.path.dirname(os.path.abspath(__file__))
@@ -19,11 +20,8 @@ AB_ZONEPATH = os.path.join(DATA_FOLDER, 'vector', 'ZONAS_LINSLEYCHILE.shp')
 CHILE_GRAYZONEPATH = os.path.join(DATA_FOLDER, 'vector', 'ZONAS_GRAYCHILE.shp')
 
 # ----------------------------- GLOBAL PARAMETERS ---------------------------- #
-try:
-    HAS_WHITEBOX = True
-    import whitebox_workflows
-except:
-    HAS_WHITEBOX = False
+# Check availability without importing the package (keeps import fast)
+HAS_WHITEBOX = importlib.util.find_spec('whitebox_workflows') is not None
 
 GDAL_EXCEPTIONS = True
 GRAVITY = 9.81
@@ -32,7 +30,6 @@ GRAVITY = 9.81
 SHYETO_DATA = pd.read_csv(SHYETO_PATH, index_col=0)
 
 # ------------------------------ UNIT HYDROGRAPH ----------------------------- #
-CHILE_UH_LINSLEYPOLYGONS = gpd.read_file(AB_ZONEPATH)
 CHILE_UH_LINSLEYPARAMS = {
     'C_t': [0.323,   0.584,   1.351,   0.386],
     'n_t': [0.422,	0.327,   0.237,   0.397],
@@ -44,7 +41,6 @@ CHILE_UH_LINSLEYPARAMS = {
 CHILE_UH_LINSLEYPARAMS = pd.DataFrame(CHILE_UH_LINSLEYPARAMS).T
 CHILE_UH_LINSLEYPARAMS.columns = ['I', 'II', 'III', 'IV']
 
-CHILE_UH_GRAYPOLYGONS = gpd.read_file(CHILE_GRAYZONEPATH)
 CHILE_UH_GRAYPARAMS = {'a': 24.48, 'b': 0.155}
 
 
@@ -110,3 +106,24 @@ DURCOEFS_PGAUGES = {
 }
 DURCOEFS_PGAUGES = pd.DataFrame(DURCOEFS_PGAUGES,
                                 index=[1, 2, 4, 6, 8, 10, 12, 14, 18, 24])
+
+
+# ------------------------------ LAZY RESOURCES ------------------------------ #
+# Vector resources are read from disk only the first time they are requested
+# (PEP 562 module __getattr__), so importing the package stays fast.
+@cache
+def _read_vector(path: str):
+    import geopandas as gpd
+    return gpd.read_file(path)
+
+
+_LAZY_VECTORS = {
+    'CHILE_UH_LINSLEYPOLYGONS': AB_ZONEPATH,
+    'CHILE_UH_GRAYPOLYGONS': CHILE_GRAYZONEPATH,
+}
+
+
+def __getattr__(name: str):
+    if name in _LAZY_VECTORS:
+        return _read_vector(_LAZY_VECTORS[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -18,8 +18,12 @@ from .global_vars import SHYETO_DATA, DURCOEFS_PGAUGES
 from .misc import obj2xarray, series2func, rsquared, alternating_block_sort
 import warnings
 
-import scipy.stats as st
-from scipy.optimize import curve_fit
+
+
+def _is_scipy_distribution(name: str) -> bool:
+    """Check if name is a scipy.stats distribution (imports scipy lazily)."""
+    import scipy.stats as st
+    return hasattr(st, name)
 
 
 # -------------------- Intensity-duration-frequency curves ------------------- #
@@ -395,6 +399,7 @@ class IDF:
             3: (self._powerlaw_type3, [[], [], [], []])  # a, b, c, + r2
         }
 
+        from scipy.optimize import curve_fit
         func, output_dims = func_map[idf_model_type]
 
         def _func2fit(i, t, rain_24, **kwargs):
@@ -649,7 +654,7 @@ class RainStorm(IDF):
         if storm_type in self.PREDEFINED_STORMS:
             self.pr_dimless = self._predefined_hyetograph(storm_type)
             self._pr_dimless_cum = self.pr_dimless.cumsum()
-        elif hasattr(st, storm_type):
+        elif _is_scipy_distribution(storm_type):
             self.pr_dimless = self._scipy_hyetograph(storm_type,
                                                      **storm_kwargs)
             self._pr_dimless_cum = self.pr_dimless.cumsum()
@@ -793,6 +798,7 @@ class RainStorm(IDF):
         loc, scale and scipy default parameters.
         """
         time_dimless = np.linspace(0, 1, n)
+        import scipy.stats as st
         distr = getattr(st, kind)
         shyeto = distr.pdf(time_dimless, loc=loc, scale=scale, **kwargs)
         shyeto /= np.sum(shyeto)  # Normalize to sum 1

@@ -11,13 +11,13 @@ import pandas as pd
 import numpy as np
 import geopandas as gpd
 import xarray as xr
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 import warnings
 
 from typing import Any
 from osgeo import gdal, gdal_array
 from shapely.geometry import Point
 from shapely.ops import split as shapely_split
-import networkx as nx
 
 from .misc import gdal2xarray, xarray2gdal, rasterize
 from .surface import SCS_MaximumRetention
@@ -263,7 +263,8 @@ def qc_fix_interior_intersections(gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
     return gpd.GeoDataFrame(new_rows, crs=gdf.crs).reset_index(drop=True)
 
 
-def rivers2graph(gdf_segments: gpd.GeoDataFrame, multigraph=False) -> nx.DiGraph:
+def rivers2graph(gdf_segments: gpd.GeoDataFrame, multigraph=False
+                 ) -> 'nx.DiGraph':
     """
     Generate a networkx directed graph following a geodataframe with river
     segments. 
@@ -288,6 +289,7 @@ def rivers2graph(gdf_segments: gpd.GeoDataFrame, multigraph=False) -> nx.DiGraph
     gdf_segments['length'] = gdf_segments.geometry.length
 
     # Create a networkx directed acyclic graph with edge attributes
+    import networkx as nx
     G = nx.MultiDiGraph() if multigraph else nx.DiGraph()
     G.graph["crs"] = gdf_segments.crs
 
@@ -339,6 +341,7 @@ def get_main_river(river_network: gpd.GeoSeries | gpd.GeoDataFrame
     G, gdf_segments = rivers2graph(river_network)
 
     # Get the main river segments
+    import networkx as nx
     mriver_nodes = nx.dag_longest_path(G, weight='length')
     mriver_edges = list(zip(mriver_nodes[:-1], mriver_nodes[1:]))
     mask = [G.edges[edge]['segment_id'] for edge in mriver_edges]

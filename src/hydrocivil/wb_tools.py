@@ -12,6 +12,7 @@ import tempfile
 import numpy as np
 import pandas as pd
 import xarray as xr
+import rioxarray  # noqa: F401  (registers the .rio accessor)
 
 import geopandas as gpd
 from shapely.geometry import LineString, Polygon
