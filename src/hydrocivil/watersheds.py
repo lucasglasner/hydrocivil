@@ -110,47 +110,43 @@ class Terrain:
 
     def _process_flow(self,
                       return_streams: bool = False,
-                      vector2geopandas: bool = False,
                       carve_dist: float = 0,
                       flow_method: str = 'd8',
+                      facc_threshold: float = 1e5,
                       **kwargs):
         """
-        Processes the flow data using the WhiteboxTools package. This method
-        preprocesses the digital elevation model (DEM) to generate hydrological
-        flow-related rasters. 
+        Hydrological preprocessing of the DEM with whitebox_workflows:
+        depressionless DEM ('elevation_nodeps'), depression depth
+        ('sink_depth'), flow direction
+        ('fdir') and flow accumulation ('facc', catchment area in m2) are
+        added to the dem dataset. Optionally the stream network is extracted
+        and stored in self.rivers.
 
         Args:
-            carve_dist (float, optional): Maximum distance to carve when
-                breaching. Defaults to 0.
-            flow_method (str, optional): Flow direction algorithm used for
-                computing flow direction and flow accumulation rasters.
-                Defaults to 'd8'. Options include: 'd8', 'rho8', 'dinf', 'fd8',
-                'Mdinf', 'Quinn1995', 'Qin2007'.
-            **kwargs: Additional keyword arguments to be passed to the
-                      `wbDEMpreprocess` function.
-        Notes:
-            - The `wbDEMpreprocess` function is used to preprocess the DEM and
-              generate flow-related rasters.
-            - The resulting rasters are merged with the existing DEM data.
-
+            return_streams (bool, optional): Whether to extract the stream
+                network. Defaults to False.
+            carve_dist (float, optional): Maximum breaching distance in cells
+                (0 = fill only). Defaults to 0.
+            flow_method (str, optional): Flow routing algorithm. Options:
+                'd8', 'rho8', 'dinf', 'fd8', 'mdinf', 'quinn1995', 'qin2007'.
+                Defaults to 'd8'.
+            facc_threshold (float, optional): Minimum catchment area (m2) of
+                a stream cell. Defaults to 1e5.
+            **kwargs: Additional keyword arguments for
+                hydrocivil.wb_tools.wbDEMpreprocess (fill_kws, breach_kws).
         """
-        from .global_vars import HAS_WHITEBOX
-        if not HAS_WHITEBOX:
-            raise ImportError('whitebox_workflows package is required for '
-                              'flow preprocessing.')
         from .wb_tools import wbDEMpreprocess
         rasters, rivers = wbDEMpreprocess(self.dem.elevation,
                                           return_streams=return_streams,
-                                          raster2xarray=True,
                                           carve_dist=carve_dist,
                                           flow_method=flow_method,
-                                          vector2geopandas=vector2geopandas,
+                                          facc_threshold=facc_threshold,
                                           **kwargs)
-        ivars = ['elevation', 'slope', 'aspect', 'hillshade']
-        self.dem = xr.merge([self.dem[ivars]]+rasters)
-        self.rivers = rivers
-        if isinstance(self.rivers, gpd.GeoDataFrame):
-            self.rivers.crs = f'epsg:{self.dem.rio.crs.to_epsg()}'
+        keep = [v for v in ('elevation', 'slope', 'aspect', 'hillshade')
+                if v in self.dem.data_vars]
+        self.dem = xr.merge([self.dem[keep], rasters])
+        if rivers is not None:
+            self.rivers = rivers
 
     def get_exposure_distribution(self, **kwargs) -> pd.Series:
         """
@@ -421,7 +417,7 @@ class RiverBasin(Terrain, LandSurface):
                                self.lulc_params.to_list())
 
     def _process_flow(self, preprocess_rivers: bool = False,
-                      carve_dist: float = 0, flow_method: str = 'rho8',
+                      carve_dist: float = 0, flow_method: str = 'd8',
                       facc_threshold: float = 1e5,
                       **kwargs):
         """
@@ -436,7 +432,6 @@ class RiverBasin(Terrain, LandSurface):
         # Flow derived params
         if preprocess_rivers:
             super()._process_flow(return_streams=True,
-                                  vector2geopandas=True,
                                   carve_dist=carve_dist,
                                   flow_method=flow_method,
                                   facc_threshold=facc_threshold,
@@ -448,8 +443,18 @@ class RiverBasin(Terrain, LandSurface):
                           'it from the DEM.')
             return
 
-        # Main river
-        mainriver = get_main_river(self.rivers)
+        # Main river: longest flow path through the network to the outlet.
+        # For a DEM derived network the outlet is the cell with the largest
+        # flow accumulation, where the network actually drains.
+        if preprocess_rivers:
+            facc = self.dem.facc.where(self.dem.elevation.notnull())
+            imax = np.unravel_index(int(facc.fillna(-1).argmax()),
+                                    facc.shape)
+            outlet = Point(facc.x.values[imax[1]], facc.y.values[imax[0]])
+        else:
+            outlet = Point(self.geoparams.loc['outlet_x'].item(),
+                           self.geoparams.loc['outlet_y'].item())
+        mainriver = get_main_river(self.rivers, outlet=outlet)
         self.main_river = mainriver
 
         # Main river stats

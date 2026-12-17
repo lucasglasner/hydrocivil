@@ -332,29 +332,94 @@ def rivers2graph(gdf_segments: gpd.GeoDataFrame, multigraph=False
     return G, gdf_segments
 
 
-def get_main_river(river_network: gpd.GeoSeries | gpd.GeoDataFrame
-                   ) -> gpd.GeoSeries | gpd.GeoDataFrame:
+def get_main_river(river_network: gpd.GeoSeries | gpd.GeoDataFrame,
+                   outlet: Point = None, snap_decimals: int = 3
+                   ) -> gpd.GeoDataFrame:
     """
-    For a given river network (shapefile with river segments) this functions
-    creates a graph with the river network and computes the main river with the
-    longest_path algorithm. 
+    Main river of a river network: the longest flow path through the
+    network that ends at the outlet.
+
+    The network is handled as an undirected graph whose nodes are the end
+    vertices of the segments (rounded to snap_decimals to join segments that
+    almost touch). Every segment of the main river is then oriented towards
+    the outlet, so the result does not depend on the digitizing direction of
+    the input segments.
 
     Args:
-        river_network (GeoDataFrame): River network (lines)
-    Returns:
-        (GeoDataFrame): Main river extracted from the river network
-    """
-    # Create River Network Graph
-    G, gdf_segments = rivers2graph(river_network)
+        river_network (GeoDataFrame | GeoSeries): River network (lines).
+        outlet (shapely Point, optional): Basin outlet. The network node
+            closest to it is used as the outlet. If None, the outlet is the
+            node where segments end without continuing (digitized direction)
+            in the largest connected part of the network.
+        snap_decimals (int, optional): Decimals used to round the segment end
+            coordinates (map units). Defaults to 3.
 
-    # Get the main river segments
+    Returns:
+        (GeoDataFrame): Main river segments ordered from the source to the
+            outlet and digitized downstream.
+    """
     import networkx as nx
-    mriver_nodes = nx.dag_longest_path(G, weight='length')
-    mriver_edges = list(zip(mriver_nodes[:-1], mriver_nodes[1:]))
-    mask = [G.edges[edge]['segment_id'] for edge in mriver_edges]
-    main_river = gdf_segments.loc[mask].copy()
-    main_river = main_river.sort_values(by='topological_order')
-    return main_river
+    import shapely
+
+    if isinstance(river_network, gpd.GeoSeries):
+        river_network = river_network.to_frame(name='geometry')
+    gdf = river_network.explode(index_parts=False)
+    gdf = gdf[~gdf.geometry.is_empty & gdf.geometry.notnull()]
+    gdf = gdf.reset_index(drop=True)
+    if gdf.empty:
+        return gdf
+
+    geoms = np.asarray(gdf.geometry.values)
+    first = np.round(shapely.get_coordinates(shapely.get_point(geoms, 0)),
+                     snap_decimals)
+    last = np.round(shapely.get_coordinates(shapely.get_point(geoms, -1)),
+                    snap_decimals)
+    first, last = list(map(tuple, first)), list(map(tuple, last))
+    lengths = shapely.length(geoms)
+
+    G = nx.MultiGraph()
+    G.add_edges_from((u, v, i, {'length': L})
+                     for i, (u, v, L) in enumerate(zip(first, last, lengths)))
+
+    # Outlet node
+    if outlet is not None:
+        nodes = list(G.nodes)
+        xy = np.asarray(nodes)
+        dist2 = (xy[:, 0] - outlet.x)**2 + (xy[:, 1] - outlet.y)**2
+        outlet_node = nodes[int(np.argmin(dist2))]
+    else:
+        component_length = {}
+        for comp in nx.connected_components(G):
+            total = sum(d['length'] for *_, d in
+                        G.subgraph(comp).edges(data=True))
+            component_length.update({n: total for n in comp})
+        starts = set(first)
+        sinks = [n for n in dict.fromkeys(last) if n not in starts]
+        candidates = sinks if sinks else list(G.nodes)
+        outlet_node = max(candidates, key=lambda n: component_length[n])
+
+    # Longest path to the outlet (shortest-path distances along the network)
+    distance, paths = nx.single_source_dijkstra(G, outlet_node,
+                                                weight='length')
+    source = max(distance, key=distance.get)
+    path = paths[source][::-1]  # source -> outlet
+
+    segment_ids, segment_geoms = [], []
+    for upstream, downstream in zip(path[:-1], path[1:]):
+        edges = G.get_edge_data(upstream, downstream)
+        key = min(edges, key=lambda k: edges[k]['length'])
+        geom = geoms[key]
+        if first[key] != upstream:
+            geom = shapely.reverse(geom)
+        segment_ids.append(key)
+        segment_geoms.append(geom)
+
+    main_river = gdf.loc[segment_ids].copy()
+    main_river = main_river.set_geometry(
+        gpd.GeoSeries(segment_geoms, index=main_river.index, crs=gdf.crs))
+    main_river['length'] = shapely.length(np.asarray(segment_geoms))
+    main_river['order_from_source'] = np.arange(len(main_river))
+    return main_river.reset_index(drop=True)
 
 
 def basin_outlet(basin, dem):

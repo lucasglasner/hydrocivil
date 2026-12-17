@@ -26,7 +26,7 @@ dependencies = [
     "scipy",
     "shapely",
     "xarray",
-    "whitebox_workflows==1.3.5"
+    "whitebox_workflows>=2.0.6,<3"
 ]
 
 

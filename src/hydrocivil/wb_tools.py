@@ -1,517 +1,425 @@
-'''
- Author: Lucas Glasner (lgvivanco96@gmail.com)
- Create Time: 2024-08-05 11:11:38
- Modified by: Lucas Glasner,
- Modified time: 2024-08-05 11:11:43
- Description: Main watershed classes
- Dependencies:
-'''
+"""
+Bridge between hydrocivil (xarray / geopandas) and whitebox_workflows (>= 2).
+
+Data exchange
+-------------
+whitebox_workflows 2.x has no Python access to vector geometries and its
+numpy conversions copy element by element, so data is exchanged through
+files in a private temporary folder: GeoTIFF for rasters and GeoPackage for
+vectors. This is faster than the in-memory alternatives (e.g. 0.4 s vs 2.7 s
+for a 12 million cell raster) and keeps the grid, CRS and nodata exactly.
+
+Tools are called through the category namespaces of WbEnvironment
+(``wbe.hydrology.*``, ``wbe.streams.*``) with keyword arguments only, as
+required by whitebox_workflows 2.x.
+"""
+
+import atexit
 import os
+import shutil
 import tempfile
+import uuid
+import warnings
+from functools import cache
+from typing import Any, Tuple
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 import rioxarray  # noqa: F401  (registers the .rio accessor)
-
 import geopandas as gpd
-from shapely.geometry import LineString, Polygon
-from typing import Tuple
-from .global_vars import HAS_WHITEBOX
 
-if HAS_WHITEBOX:
-    import whitebox_workflows as wbw
-    from whitebox_workflows import VectorGeometryType
+WBW_MIN_VERSION = (2, 0, 6)
+WBW_MAX_VERSION = (3, 0, 0)  # exclusive
+TOOL_NAMESPACES = ('hydrology', 'streams', 'terrain', 'raster', 'vector',
+                   'conversion')
+
+
+# ------------------------------- Environment -------------------------------- #
+def _version_tuple(version: str) -> tuple:
+    parts = []
+    for p in version.split('.')[:3]:
+        digits = ''.join(c for c in p if c.isdigit())
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+@cache
+def get_environment():
+    """
+    Return the (single, lazily created) whitebox_workflows environment.
+
+    Raises:
+        ImportError: If whitebox_workflows is missing or its version is not
+            supported.
+    """
+    try:
+        import whitebox_workflows as wbw
+        from importlib.metadata import version
+    except ImportError as e:
+        raise ImportError('whitebox_workflows (>= 2.0.6) is required for '
+                          'this functionality: pip install '
+                          '"whitebox-workflows>=2.0.6,<3"') from e
+    current = _version_tuple(version('whitebox-workflows'))
+    if not WBW_MIN_VERSION <= current < WBW_MAX_VERSION:
+        raise ImportError(f'whitebox_workflows {current} is not supported; '
+                          f'hydrocivil needs >= {WBW_MIN_VERSION} and '
+                          f'< {WBW_MAX_VERSION}.')
     wbe = wbw.WbEnvironment()
+    wbe.verbose = False
+    return wbe
 
-# ---------------------------- wb2py functionality --------------------------- #
+
+# Category namespace of the tools used by hydrocivil. Accessing a tool on a
+# category costs ~0.25 s (whitebox builds it from its catalog), so tools are
+# resolved once per session and cached.
+TOOL_CATEGORY = {
+    **dict.fromkeys(['sink', 'fill_depressions',
+                     'breach_depressions_least_cost', 'd8_pointer',
+                     'rho8_pointer', 'dinf_pointer', 'fd8_pointer',
+                     'd8_flow_accum', 'rho8_flow_accum', 'dinf_flow_accum',
+                     'fd8_flow_accum', 'mdinf_flow_accum',
+                     'quinn_flow_accumulation', 'qin_flow_accumulation',
+                     'snap_pour_points', 'watershed'], 'hydrology'),
+    **dict.fromkeys(['extract_streams', 'raster_streams_to_vector',
+                     'strahler_stream_order'], 'streams'),
+}
 
 
-def wbRaster2numpy(obj: wbw.Raster) -> np.ndarray:
+@cache
+def tool(name: str):
     """
-    This function grabs a whitebox_workflows Raster object and return
-    the image data as a numpy array
+    Get (and cache) a whitebox_workflows tool by name from its category
+    namespace. Tools must be called with keyword arguments only.
+    """
+    wbe = get_environment()
+    if name in TOOL_CATEGORY:
+        return getattr(getattr(wbe, TOOL_CATEGORY[name]), name)
+    for namespace in TOOL_NAMESPACES:
+        ns = getattr(wbe, namespace, None)
+        if ns is not None and name in dir(ns):
+            return getattr(ns, name)
+    raise AttributeError(f"whitebox_workflows tool '{name}' not found")
+
+
+# ------------------------------ Scratch folder ------------------------------ #
+@cache
+def _scratch_dir() -> str:
+    path = tempfile.mkdtemp(prefix='hydrocivil_wbw_')
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
+def _scratch_path(extension: str) -> str:
+    # whitebox writes corrupt GeoPackages for layer names starting with a digit
+    return os.path.join(_scratch_dir(), f'hc_{uuid.uuid4().hex}{extension}')
+
+
+def _remove(path: str) -> None:
+    """Best effort removal (files may still be held open on Windows)."""
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+# --------------------------------- Rasters ---------------------------------- #
+def xarray2wbRaster(da: xr.DataArray):
+    """
+    Convert a 2D georeferenced xarray.DataArray to a whitebox_workflows
+    Raster. NaN cells become nodata.
 
     Args:
-        obj (whitebox_workflows.Raster): A whitebox Raster object
+        da (xr.DataArray): 2D raster with a CRS (rioxarray).
 
     Returns:
-        (numpy.array): data
+        whitebox_workflows.Raster
     """
-    rows = int(np.ceil(obj.configs.rows))
-    columns = int(np.ceil(obj.configs.columns))
+    da = da.squeeze(drop=True)
+    if da.ndim != 2:
+        raise ValueError(f'Expected a 2D raster, got dims {da.dims}')
+    if da.rio.crs is None:
+        raise ValueError('Raster has no CRS (use da.rio.write_crs)')
+    da = da.astype('float64')
+    da = da.rio.write_nodata(np.nan, encoded=False)
+    da.attrs.pop('_FillValue', None)
+    path = _scratch_path('.tif')
+    da.rio.to_raster(path)
+    return get_environment().read_raster(path)
 
-    # Initialize with nodata
-    arr = np.full([rows, columns], np.nan)
-    for row in range(0, obj.configs.rows):
-        arr[row, :] = obj.get_row_data(row)
-    return arr
 
-
-def wbRaster2xarray(obj: wbw.Raster, exchange_rowcol: bool = False,
-                    flip_y: bool = False, flip_x: bool = False
-                    ) -> xr.DataArray:
+def wbRaster2xarray(raster, like: xr.DataArray = None,
+                    name: str = None) -> xr.DataArray:
     """
-    This function grabs a whitebox_workflows Raster object and returns
-    the image data as an xarray DataArray.
+    Convert a whitebox_workflows Raster to an xarray.DataArray. Nodata cells
+    become NaN.
 
     Args:
-        obj (whitebox_workflows.Raster): A whitebox Raster object
-        exchange_rowcol (bool, optional): Whether to flip rows and columns.
-            Defaults to False.
-        flip_y (bool, optional): Whether to flip the y-axis. Defaults to False.
-        flip_x (bool, optional): Whether to flip the x-axis. Defaults to False.
+        raster (whitebox_workflows.Raster): Input raster.
+        like (xr.DataArray, optional): Reference raster. If given, the output
+            must share its grid (checked) and takes its exact coordinates and
+            CRS.
+        name (str, optional): Name of the output DataArray.
 
     Returns:
-        xr.DataArray: The raster data as an xarray DataArray.
+        xr.DataArray
     """
-    xstart, xend = obj.configs.west, obj.configs.east
-    ystart, yend = obj.configs.south, obj.configs.north
-    if exchange_rowcol:
-        x = np.linspace(xstart, xend, obj.configs.rows)
-        y = np.linspace(ystart, yend, obj.configs.columns)[::-1]
-    else:
-        x = np.linspace(xstart, xend, obj.configs.columns)
-        y = np.linspace(ystart, yend, obj.configs.rows)[::-1]
-
-    if flip_y:
-        y = y[::-1]
-    if flip_x:
-        x = x[::-1]
-
-    x = x+obj.configs.resolution_x/2
-    y = y-obj.configs.resolution_y/2
-
-    da = xr.DataArray(data=wbRaster2numpy(obj),
-                      dims=['y', 'x'],
-                      coords={'x': ('x', x, {'units': obj.configs.xy_units}),
-                              'y': ('y', y, {'units': obj.configs.xy_units})},
-                      attrs={'title': obj.configs.title,
-                             '_FillValue': obj.configs.nodata,
-                             'wkt_code': obj.configs.coordinate_ref_system_wkt,
-                             'epsg_code': obj.configs.epsg_code})
-    da = da.where(da != obj.configs.nodata)
-
+    path = _scratch_path('.tif')
+    get_environment().write_raster(raster, path)
+    with rioxarray.open_rasterio(path, masked=True) as src:
+        da = src.squeeze(drop=True).load()
+    _remove(path)
+    if like is not None:
+        like = like.squeeze(drop=True)
+        same = (da.shape == like.shape
+                and np.allclose(da['x'].values, like['x'].values)
+                and np.allclose(da['y'].values, like['y'].values))
+        if not same:
+            raise RuntimeError('whitebox output grid does not match the '
+                               'reference raster grid')
+        da = da.assign_coords(x=like['x'], y=like['y'])
+        if like.rio.crs is not None:
+            da = da.rio.write_crs(like.rio.crs)
+    da.attrs = {}
+    if name is not None:
+        da.name = name
     return da
 
 
-def wbAttributes2DataFrame(obj: wbw.Vector) -> pd.DataFrame:
+# --------------------------------- Vectors ---------------------------------- #
+def geopandas2wbVector(gdf: gpd.GeoDataFrame | gpd.GeoSeries):
     """
-    This function grabs a whitebox_workflows vector object and recuperates
-    the attribute table as a pandas dataframe.
+    Convert a GeoDataFrame (or GeoSeries) to a whitebox_workflows Vector.
+    """
+    if isinstance(gdf, gpd.GeoSeries):
+        gdf = gdf.to_frame(name='geometry')
+    path = _scratch_path('.gpkg')
+    gdf.to_file(path, driver='GPKG')
+    return get_environment().read_vector(path)
+
+
+def wbVector2geopandas(vector, crs: Any = None) -> gpd.GeoDataFrame:
+    """
+    Convert a whitebox_workflows Vector to a GeoDataFrame.
 
     Args:
-        obj (whitebox_workflows.Vector): A whitebox Vector object
-
-    Returns:
-        df (pd.DataFrame): Vector Attribute Table 
+        vector (whitebox_workflows.Vector): Input vector.
+        crs (optional): CRS to assign when the vector has none.
     """
-    attrs = obj.attributes.fields
-    names = [field.name for field in attrs]
-
-    df = []
-    for c in names:
-        values = []
-        for i in range(obj.num_records):
-            val = obj.get_attribute_value(i, c)
-            values.append(val)
-        values = pd.Series(values, index=range(obj.num_records), name=c)
-        df.append(values)
-
-    df = pd.concat(df, axis=1)
-    return df
-
-
-def wbPoint2geopandas(obj: wbw.Vector, crs: str = None) -> gpd.GeoDataFrame:
-    """
-    This function transform a whitebox_workflows Point layer to a geopandas
-    GeoDataFrame.
-
-    Args:
-        obj (whitebox_workflows.Vector): A whitebox vector object with points
-        crs (str, optional): Cartographic Projection. Defaults to None.
-
-    Returns:
-        gdf (geopandas.GeoDataFrame): Point layer as a GeoDataFrame
-    """
-    xs = []
-    ys = []
-    for rec in obj:
-        x, y = rec.get_xy_data()
-        xs.append(x)
-        ys.append(y)
-    xs, ys = np.array(xs).squeeze(), np.array(ys).squeeze()
-    gdf = gpd.GeoDataFrame(geometry=gpd.points_from_xy(xs, ys), crs=crs)
-    gdf_attrs = wbAttributes2DataFrame(obj)
-    gdf = pd.concat([gdf_attrs, gdf], axis=1).set_geometry('geometry')
+    path = _scratch_path('.gpkg')
+    get_environment().write_vector(vector, path)
+    gdf = gpd.read_file(path)
+    _remove(path)
+    if crs is not None:
+        if gdf.crs is None:
+            gdf = gdf.set_crs(crs)
+        elif not gdf.crs.equals(crs):
+            gdf = gdf.to_crs(crs)
     return gdf
 
 
-def wbLine2geopandas(obj: wbw.Vector, crs: str = None) -> gpd.GeoDataFrame:
+# ------------------------------- Hydrology ---------------------------------- #
+# flow method: (pointer tool, accumulation tool, accumulation from pointer?)
+FLOW_METHODS = {
+    'd8': ('d8_pointer', 'd8_flow_accum', True),
+    'rho8': ('rho8_pointer', 'rho8_flow_accum', True),
+    'dinf': ('dinf_pointer', 'dinf_flow_accum', True),
+    'fd8': ('fd8_pointer', 'fd8_flow_accum', False),
+    'mdinf': ('dinf_pointer', 'mdinf_flow_accum', False),
+    'quinn1995': ('fd8_pointer', 'quinn_flow_accumulation', False),
+    'qin2007': ('fd8_pointer', 'qin_flow_accumulation', False),
+}
+
+
+def wbDEMfill(dem, carve_dist: float = 0, fill_kws: dict = None,
+              breach_kws: dict = None) -> Any:
     """
-    This function transform a whitebox_workflows Line layer to a geopandas
-    GeoDataFrame.
+    Remove topographic depressions from a DEM.
 
     Args:
-        obj (whitebox_workflows.Vector): A whitebox vector object with lines
-        crs (str, optional): Cartographic Projection. Defaults to None.
+        dem (whitebox_workflows.Raster): Input DEM.
+        carve_dist (float, optional): Maximum breaching distance in cells.
+            If 0 (default) depressions are only filled; otherwise they are
+            breached (least cost) first and the remaining ones filled.
+        fill_kws (dict, optional): Extra arguments for fill_depressions.
+        breach_kws (dict, optional): Extra arguments for
+            breach_depressions_least_cost.
 
     Returns:
-        gdf (geopandas.GeoDataFrame): Lines as a GeoDataFrame object
+        whitebox_workflows.Raster: Depressionless DEM.
     """
-    xs = []
-    ys = []
-    for rec in obj:
-        parts = rec.parts
-        num_parts = rec.num_parts
-        part_num = 1  # actually the next part
-        x, y = rec.get_xy_data()
-        for i in range(len(x)):
-            if part_num < num_parts and i == parts[part_num]:
-                xs.append(np.nan)  # discontinuity
-                ys.append(np.nan)  # discontinuity
-                part_num += 1
-
-            xs.append(x[i])
-            ys.append(y[i])
-        xs.append(np.nan)  # discontinuity
-        ys.append(np.nan)  # discontinuity
-    xs, ys = np.array(xs).squeeze(), np.array(ys).squeeze()
-
-    breaks = np.where(np.isnan(xs))[0]
-    slices = [slice(None, breaks[0])]
-    for i in range(len(breaks)-1):
-        slices.append(slice(breaks[i]+1, breaks[i+1]))
-
-    lines = []
-    for s in slices:
-        line = LineString([(x, y) for x, y in zip(xs[s], ys[s])])
-        lines.append(line)
-
-    gdf = gpd.GeoDataFrame(geometry=lines, crs=crs)
-    gdf_attrs = wbAttributes2DataFrame(obj)
-    gdf = pd.concat([gdf_attrs, gdf], axis=1).set_geometry('geometry')
-
-    return gdf
+    if carve_dist:
+        dem = tool('breach_depressions_least_cost')(
+            dem=dem, max_dist=int(carve_dist), **(breach_kws or {}))
+    return tool('fill_depressions')(dem=dem, **(fill_kws or {}))
 
 
-def wbPolygon2geopandas(obj: wbw.Vector, crs: str = None) -> gpd.GeoDataFrame:
+def wbDEMflow(dem_no_deps, method: str = 'd8') -> Tuple[Any, Any]:
     """
-    This function transform a whitebox_workflows Polygon layer to a geopandas
-    GeoDataFrame.
+    Flow direction and flow accumulation (catchment area, m2) of a
+    depressionless DEM.
 
     Args:
-        obj (whitebox_workflows.Vector): A whitebox vector object with polygons
-        crs (str, optional): Cartographic Projection. Defaults to None.
+        dem_no_deps (whitebox_workflows.Raster): Depressionless DEM.
+        method (str, optional): Flow routing algorithm. Options: 'd8',
+            'rho8', 'dinf', 'fd8', 'mdinf', 'quinn1995', 'qin2007'
+            (case insensitive). Defaults to 'd8'.
 
     Returns:
-        gdf (geopandas.GeoDataFrame): Polygons as a GeoDataFrame object
+        (tuple): flow direction (pointer) and flow accumulation rasters.
     """
-    xs = []
-    ys = []
-    for rec in obj:
-        parts = rec.parts
-        num_parts = rec.num_parts
-        part_num = 1  # actually the next part
-        x, y = rec.get_xy_data()
-        for i in range(len(x)):
-            if part_num < num_parts and i == parts[part_num]:
-                xs.append(np.nan)  # discontinuity
-                ys.append(np.nan)  # discontinuity
-                part_num += 1
-
-            xs.append(x[i])
-            ys.append(y[i])
-
-        xs.append(np.nan)  # discontinuity
-        ys.append(np.nan)  # discontinuity
-
-    xs, ys = np.array(xs).squeeze(), np.array(ys).squeeze()
-
-    breaks = np.where(np.isnan(xs))[0]
-    slices = [slice(None, breaks[0])]
-    for i in range(len(breaks)-1):
-        slices.append(slice(breaks[i]+1, breaks[i+1]))
-
-    poly = []
-    for s in slices:
-        line = Polygon([(x, y) for x, y in zip(xs[s], ys[s])])
-        poly.append(line)
-
-    gdf = gpd.GeoDataFrame(geometry=poly, crs=crs)
-    gdf_attrs = wbAttributes2DataFrame(obj)
-    gdf = pd.concat([gdf_attrs, gdf], axis=1).set_geometry('geometry')
-
-    return gdf
-
-
-def wbVector2geopandas(obj: wbw.Vector, crs: str = None) -> gpd.GeoDataFrame:
-    """
-    This function transform a whitebox_workflows vector layer to a geopandas
-    GeoDataFrame.
-
-    Args:
-        obj (whitebox_workflows.Vector): A whitebox Vector object
-        crs (str, optional): Cartographic Projection. Defaults to None.
-
-    Returns:
-        gdf (geopandas.GeoDataFrame): Vector layer as a GeoDataFrame object
-    """
-    if obj is None:
-        return gpd.GeoDataFrame()
-    obj_type = obj.header.shape_type.base_shape_type()
-    if obj_type == VectorGeometryType.Point:
-        return wbPoint2geopandas(obj, crs=crs)
-
-    elif obj_type == VectorGeometryType.PolyLine:
-        return wbLine2geopandas(obj, crs=crs)
-
-    else:  # Polygon
-        return wbPolygon2geopandas(obj, crs=crs)
-
-
-def xarray2wbRaster(da: xr.DataArray) -> wbw.Raster:
-    """
-    Convert an xarray DataArray to a WhiteboxTools Raster.
-
-    Args:
-        da (xr.DataArray): Input xarray DataArray containing raster data.
-
-    Returns:
-        wbw.Raster: A new raster created from the DataArray.
-    """
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        fpath = os.path.join(tmpdirname, f'{os.path.basename(tmpdirname)}.tif')
-        da.attrs.pop('_FillValue', None)
-        da.rio.to_raster(fpath)
-        wda = wbe.read_raster(fpath)
-    return wda
-
-
-def geopandas2wbVector(gdf: gpd.GeoDataFrame) -> wbw.Vector:
-    """
-    Convert a GeoDataFrame to a WhiteboxTools Vector.
-
-    Args:
-        gdf (gpd.GeoDataFrame): Input GeoDataFrame containing vector data.
-
-    Returns:
-        wbw.Vector: A new vector created from the GeoDataFrame.
-    """
-    with tempfile.TemporaryDirectory() as tmpdirname:
-        fpath = os.path.join(tmpdirname, f'{os.path.basename(tmpdirname)}.shp')
-        gdf.to_file(fpath)
-        wv = wbe.read_vector(fpath)
-    return wv
-
-
-# ------------------------- DEM preprocessing methods ------------------------ #
-
-def wbDEMflow(dem_no_deps: wbw.Raster | xr.DataArray,
-              method: str = 'd8',
-              input_is_xarray: bool = False
-              ) -> Tuple[wbw.Raster | xr.DataArray, wbw.Raster | xr.DataArray]:
-    """
-    Given a depresionless DEM this function computes flow direction and 
-    flow accumulation with different methods.
-    Args:
-        dem_no_deps (wbw.Raster, xr.DataArray): Input depresionless DEM. 
-        flow_method (str, optional): Flow direction algorithm used for
-            computing flow direction and flow accumulation rasters. 
-            Defaults to 'd8'. Options include:
-                'd8', 'rho8', 'dinf', 'fd8', 'Mdinf', 'Quinn1995', 'Qin2007'.
-        input_is_xarray (bool, optional): Whether to transform the input
-            xarray object to a whitebox_workflows Raster. Defaults to False.
-
-    Raises:
-        ValueError: If given an unknown flow computation method.
-
-    Returns:
-        (tuple): flow direction raster, flow accumulation raster
-    """
-    if input_is_xarray:
-        dem_no_deps = xarray2wbRaster(dem_no_deps)
-
-    methods = {
-        'd8': (wbe.d8_pointer, wbe.d8_flow_accum, True),
-        'rho8': (wbe.rho8_pointer, wbe.rho8_flow_accum, True),
-        'dinf': (wbe.dinf_pointer, wbe.dinf_flow_accum, True),
-        'fd8': (wbe.fd8_pointer, wbe.fd8_flow_accum, False),
-        'Mdinf': (wbe.dinf_pointer, wbe.mdinf_flow_accum, False),
-        'Quinn1995': (wbe.fd8_pointer, wbe.quinn_flow_accumulation, False),
-        'Qin2007': (wbe.fd8_pointer, wbe.qin_flow_accumulation, False),
-    }
-
-    if method not in methods:
-        raise ValueError(f"'{method}': Unknown flow direction method!")
-
-    ptr_func, accum_func, use_pointer = methods[method]
-    fdir = ptr_func(dem_no_deps)
-    facc = accum_func(fdir if use_pointer else dem_no_deps,
-                      **(dict(input_is_pointer=True) if use_pointer else {}),
-                      out_type='catchment area')
-
-    # Compute flow path length
-    # flen = wbe.downslope_flowpath_length(fdir)
-    if input_is_xarray:
-        fdir = wbRaster2xarray(fdir).to_dataset(name='fdir')
-        facc = wbRaster2xarray(facc).to_dataset(name='facc')
-        # flen = wbRaster2xarray(flen).to_dataset(name='flen')
-    return fdir, facc  # , flen
-
-
-def wbDEMfill(dem: wbw.Raster | xr.DataArray,
-              input_is_xarray: bool = False,
-              carve_dist: float = 0,
-              fill_kws: dict = {},
-              breach_kws: dict = {}):
-    """
-
-    Args:
-        dem (wbw.Raster, xr.DataArray): Input digital elevation model.
-        input_is_xarray (bool, optional): Whether to transform the input
-            xarray object to a whitebox_workflows Raster. Defaults to False.
-        carve_dist (float, optional): Maximum distance to carve when breaching.
-            Defaults to 0.
-        fill_kws (dict, optional): Additional arguments for the fill
-            depressions method.
-        breach_kws (dict, optional): Additional arguments for the breach
-            depressions method.
-
-    Returns:
-        (tuple): smoothed DEM raster, hillshade raster, sinks raster and
-                 depresionless DEM raster.
-    """
-    if input_is_xarray:
-        dem = xarray2wbRaster(dem)
-
-    # Compute sinks
-    sinks = wbe.sink(dem)
-
-    # Create the depressionless DEM
-    if carve_dist != 0:
-        dem_no_deps = wbe.breach_depressions_least_cost(dem,
-                                                        max_dist=carve_dist,
-                                                        **breach_kws)
-        dem_no_deps = wbe.fill_depressions(dem_no_deps, **fill_kws)
+    key = method.lower()
+    if key not in FLOW_METHODS:
+        raise ValueError(f"'{method}': Unknown flow direction method! "
+                         f"Options: {list(FLOW_METHODS)}")
+    pointer_name, accum_name, from_pointer = FLOW_METHODS[key]
+    fdir = tool(pointer_name)(dem=dem_no_deps)
+    if from_pointer:
+        facc = tool(accum_name)(input=fdir, input_is_pointer=True,
+                                out_type='ca')
     else:
-        dem_no_deps = wbe.fill_depressions(dem, **fill_kws)
-
-    if input_is_xarray:
-        dem = wbRaster2xarray(dem).to_dataset(name='elevation_smooth')
-        sinks = wbRaster2xarray(sinks).to_dataset(name='sinks')
-        dem_no_deps = wbRaster2xarray(dem_no_deps).to_dataset(
-            name='elevation_nodeps')
-    return (sinks, dem_no_deps)
+        facc = tool(accum_name)(dem=dem_no_deps, out_type='ca')
+    return fdir, facc
 
 
-def wbDEMstreams(dem: wbw.Raster,
-                 fdir: wbw.Raster,
-                 facc: wbw.Raster,
-                 facc_threshold: float = 1e6):
+def wbDEMstreams(d8_pointer, facc, facc_threshold: float = 1e5,
+                 crs: Any = None) -> Tuple[gpd.GeoDataFrame, Any]:
     """
-    Extracts stream networks from a DEM using flow direction and flow
-    accumulation rasters.
+    Extract the stream network from a D8 pointer and a flow accumulation
+    raster (catchment area in m2).
+
     Args:
-        dem (wbw.Raster): Digital Elevation Model raster.
-        fdir (wbw.Raster): Flow direction raster.
-        facc (wbw.Raster): Flow accumulation raster.
-        facc_threshold (float, optional): Threshold for flow
-            accumulation to define streams. Defaults to 1e6 (1 km2).
+        d8_pointer (whitebox_workflows.Raster): D8 flow pointer.
+        facc (whitebox_workflows.Raster): Flow accumulation (m2).
+        facc_threshold (float, optional): Minimum catchment area (m2) of a
+            stream cell. Defaults to 1e5 (0.1 km2).
+        crs (optional): CRS of the output network.
+
     Returns:
-        geopandas.GeoDataFrame: GeoDataFrame containing the extracted stream
-            network.
+        (tuple): stream network as a GeoDataFrame (one line per stream link,
+            digitized downstream, with its Strahler order) and the stream
+            raster.
     """
-    streams_r = wbe.extract_streams(facc, facc_threshold)
-    streams_v = wbe.raster_streams_to_vector(streams_r, fdir)
-    streams_v = wbe.vector_stream_network_analysis(streams_v, dem)[0]
-    return streams_v, streams_r
+    streams_r = tool('extract_streams')(flow_accumulation=facc,
+                                        threshold=float(facc_threshold),
+                                        zero_background=True)
+    streams_v = tool('raster_streams_to_vector')(d8_pntr=d8_pointer,
+                                                 streams_raster=streams_r)
+    streams = wbVector2geopandas(streams_v, crs=crs)
+    order = tool('strahler_stream_order')(d8_pntr=d8_pointer,
+                                          streams=streams_r,
+                                          zero_background=True)
+    order = wbRaster2xarray(order)
+    # Order of each link: value at the second vertex (inside the link)
+    if len(streams):
+        import shapely
+        pts = shapely.get_point(np.asarray(streams.geometry.values),
+                                np.minimum(1, shapely.get_num_points(
+                                    np.asarray(streams.geometry.values)) - 1))
+        xy = shapely.get_coordinates(pts)
+        values = order.sel(x=xr.DataArray(xy[:, 0]),
+                           y=xr.DataArray(xy[:, 1]), method='nearest')
+        streams['strahler_order'] = values.values.astype(float)
+    streams = streams.drop(columns=['FID', 'STRM_VAL'], errors='ignore')
+    return streams, streams_r
 
 
 def wbDEMpreprocess(dem: xr.DataArray,
-                    raster2xarray: bool = False,
-                    vector2geopandas: bool = False,
                     carve_dist: float = 0,
                     flow_method: str = 'd8',
                     return_streams: bool = False,
                     facc_threshold: float = 1e5,
-                    fill_kws: dict = {},
-                    breach_kws: dict = {}) -> Tuple[xr.Dataset,
-                                                    gpd.GeoDataFrame]:
+                    fill_kws: dict = None,
+                    breach_kws: dict = None
+                    ) -> Tuple[xr.Dataset, gpd.GeoDataFrame | None]:
     """
-    Preprocess a DEM (Digital Elevation Model) using WhiteboxTools to create
-    a depressionless DEM, compute flow direction, flow accumulation, and flow
-    length. Optionally, extract stream networks.
+    Hydrological preprocessing of a DEM with whitebox_workflows:
+    depressionless DEM, depression depth, flow direction, flow accumulation
+    and, optionally, the stream network.
 
     Args:
-        dem (xr.DataArray): Input DEM as an xarray DataArray.
-        raster2xarray (bool, optional): Whether to transform output rasters
-            to xarray objects. Defaults to False.
-        vector2geopandas (bool, optional): Whether to transform output vectors
-            to geopandas objects. Defaults to False.
-        carve_dist (float, optional): Maximum distance to carve when breaching.
-            Defaults to 0.
-        flow_method (str, optional): Flow direction algorithm used for
-            computing flow direction and flow accumulation rasters. Defaults to
-            'd8'. Options include: 'd8', 'rho8', 'dinf', 'fd8', 'Mdinf',
-            'Quinn1995', 'Qin2007'.
-        return_streams (bool, optional): Whether to extract and return stream
-            networks. Defaults to False.
-        facc_threshold (float, optional): Threshold for flow
-            accumulation to define streams. Defaults to 1e5.
-        fill_kws (dict, optional): Additional arguments for the fill
-            depressions method.
-        breach_kws (dict, optional): Additional arguments for the breach
-            depressions method.
-    Returns
-        Tuple[xr.Dataset, gpd.GeoDataFrame]: A tuple containing:
-            - xr.Dataset: Dataset with flow direction, flow accumulation,
-                and flow length.
-            - gpd.GeoDataFrame: GeoDataFrame with stream networks if
-                return_streams is True, otherwise an empty GeoDataFrame.
+        dem (xr.DataArray): Input DEM (2D, with CRS).
+        carve_dist (float, optional): Maximum breaching distance in cells
+            (0 = fill only). Defaults to 0.
+        flow_method (str, optional): Flow routing algorithm for fdir and
+            facc. See wbDEMflow. Defaults to 'd8'. Streams always use D8.
+        return_streams (bool, optional): Whether to extract the stream
+            network. Defaults to False.
+        facc_threshold (float, optional): Minimum catchment area (m2) of a
+            stream cell. Defaults to 1e5.
+        fill_kws (dict, optional): Extra arguments for fill_depressions.
+        breach_kws (dict, optional): Extra arguments for
+            breach_depressions_least_cost.
+
+    Returns:
+        (tuple): xr.Dataset with 'elevation_nodeps', 'sink_depth' (m of
+            fill, 0 outside depressions), 'fdir', 'facc' (catchment area, m2)
+            (and 'streams') on the DEM grid, and the stream network
+            GeoDataFrame (None if return_streams is False).
     """
-    def _getf64(obj):
-        """
-        Simple function to return whitebox object datatype as float64
-        """
-        try:
-            return obj.get_value_as_f64()
-        except Exception:
-            return obj
-    dem_x = dem.copy()
-    dem = xarray2wbRaster(dem)
-
-    # DEM preprocess sinks
-    sinks, dem_no_deps = wbDEMfill(dem, carve_dist=carve_dist,
-                                   fill_kws=fill_kws, breach_kws=breach_kws)
-
-    # Compute flow direction and accumulation
+    dem = dem.squeeze(drop=True)
+    wb_dem = xarray2wbRaster(dem)
+    dem_no_deps = wbDEMfill(wb_dem, carve_dist=carve_dist,
+                            fill_kws=fill_kws, breach_kws=breach_kws)
     fdir, facc = wbDEMflow(dem_no_deps, method=flow_method)
 
-    # Join rasters
-    names = ['elevation_nodeps', 'sinks', 'fdir', 'facc']
-    rasters = [dem_no_deps, sinks, fdir, facc]
-
-    # Compute vector streams if asked and return final results
+    rasters = {'elevation_nodeps': dem_no_deps, 'fdir': fdir, 'facc': facc}
+    streams_v = None
     if return_streams:
-        streams_v, streams_r = wbDEMstreams(dem, fdir, facc,
-                                            facc_threshold=facc_threshold)
-        names.append('streams')
-        rasters.append(streams_r)
-    else:
-        streams_v = None
+        d8 = fdir if flow_method.lower() == 'd8' else \
+            tool('d8_pointer')(dem=dem_no_deps)
+        streams_v, streams_r = wbDEMstreams(d8, facc,
+                                            facc_threshold=facc_threshold,
+                                            crs=dem.rio.crs)
+        rasters['streams'] = streams_r
 
-    # Transform whitebox Raster objects to xarray data arrays
-    if raster2xarray:
-        nrasters = []
-        for n, da in zip(names, rasters):
-            da = wbRaster2xarray(da).to_dataset(name=n)
-            da = da.reindex(x=dem_x.x, y=dem_x.y, method='nearest')
-            da = da.where(~dem_x.isnull()).rio.write_crs(dem_x.rio.crs)
-            nrasters.append(da)
-        rasters = nrasters
+    valid = dem.notnull()
+    out = {}
+    for name, raster in rasters.items():
+        da = wbRaster2xarray(raster, like=dem, name=name)
+        out[name] = da.where(valid)
+    out['sink_depth'] = (out['elevation_nodeps'] - dem).clip(min=0)
+    out = xr.Dataset(out).rio.write_crs(dem.rio.crs)
+    return out, streams_v
 
-    if vector2geopandas:
-        streams_v = wbVector2geopandas(streams_v).map(lambda x: _getf64(x))
 
-    return (rasters, streams_v)
+def wbDEMwatershed(dem: xr.DataArray, outlet: Any, snap_dist: float = None,
+                   carve_dist: float = 0) -> xr.DataArray:
+    """
+    Delineate the watershed draining to an outlet point.
+
+    Args:
+        dem (xr.DataArray): Input DEM (2D, with CRS).
+        outlet (shapely Point | GeoSeries | GeoDataFrame): Outlet point in
+            the DEM CRS.
+        snap_dist (float, optional): Maximum distance (map units) to snap
+            the outlet to the cell with the largest flow accumulation.
+            Defaults to 5 cells.
+        carve_dist (float, optional): Maximum breaching distance in cells
+            (0 = fill only). Defaults to 0.
+
+    Returns:
+        xr.DataArray: Boolean watershed mask on the DEM grid.
+    """
+    from shapely.geometry.base import BaseGeometry
+    dem = dem.squeeze(drop=True)
+    if isinstance(outlet, BaseGeometry):
+        outlet = gpd.GeoSeries([outlet], crs=dem.rio.crs)
+    outlet = outlet.to_crs(dem.rio.crs)
+    if snap_dist is None:
+        snap_dist = 5 * max(abs(r) for r in dem.rio.resolution())
+
+    dem_no_deps = wbDEMfill(xarray2wbRaster(dem), carve_dist=carve_dist)
+    d8, facc = wbDEMflow(dem_no_deps, method='d8')
+    pour_pts = geopandas2wbVector(outlet)
+    snapped_path = _scratch_path('.gpkg')
+    snapped = tool('snap_pour_points')(pour_pts=pour_pts, flow_accum=facc,
+                                       snap_dist=float(snap_dist),
+                                       output=snapped_path)
+    if snapped is None or isinstance(snapped, str):
+        snapped = get_environment().read_vector(snapped_path)
+    basin = tool('watershed')(d8_pntr=d8, pour_pts=snapped)
+    basin = wbRaster2xarray(basin, like=dem, name='watershed')
+    mask = (basin.fillna(0) > 0) & dem.notnull()
+    if not bool(mask.any()):
+        warnings.warn('Empty watershed: check the outlet location.')
+    return mask
