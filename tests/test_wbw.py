@@ -1,6 +1,6 @@
 """
-Tests of the whitebox_workflows bridge (hydrocivil.wb_tools) and of the main
-river extraction (hydrocivil.geomorphology.get_main_river).
+Tests of the whitebox_workflows bridge (hydrocivil.gis.wbw) and of the main
+river extraction (hydrocivil.gis.rivers.get_main_river).
 """
 import numpy as np
 import pytest
@@ -9,9 +9,9 @@ import geopandas as gpd
 from shapely.geometry import LineString, Point
 
 from helpers import EXAMPLE_KINDS
-from hydrocivil.geomorphology import get_main_river
+from hydrocivil.gis.rivers import get_main_river
 
-wb_tools = pytest.importorskip('hydrocivil.wb_tools')
+wbw = pytest.importorskip('hydrocivil.gis.wbw')
 pytest.importorskip('whitebox_workflows')
 
 
@@ -62,13 +62,13 @@ def test_main_river_longest_tributary_wins(toy_network):
 # ------------------------------- Data bridge -------------------------------- #
 @pytest.fixture(scope='module')
 def small_dem():
-    from hydrocivil.resources import load_example_data
+    from hydrocivil.data import load_example_data
     return load_example_data('small')[2].squeeze(drop=True)
 
 
 def test_raster_roundtrip_is_exact(small_dem):
     dem = small_dem.where(small_dem > small_dem.quantile(0.1))  # add NaNs
-    back = wb_tools.wbRaster2xarray(wb_tools.xarray2wbRaster(dem))
+    back = wbw.wbRaster2xarray(wbw.xarray2wbRaster(dem))
     assert back.shape == dem.shape
     np.testing.assert_allclose(back.x, dem.x)
     np.testing.assert_allclose(back.y, dem.y)
@@ -81,7 +81,7 @@ def test_vector_roundtrip():
                            geometry=[LineString([(0, 0), (1, 1)]),
                                      LineString([(1, 1), (2, 0)])],
                            crs=32719)
-    back = wb_tools.wbVector2geopandas(wb_tools.geopandas2wbVector(gdf))
+    back = wbw.wbVector2geopandas(wbw.geopandas2wbVector(gdf))
     assert back.crs == gdf.crs
     assert len(back) == 2
     assert back.geometry.geom_equals_exact(gdf.geometry, 1e-9).all()
@@ -89,13 +89,13 @@ def test_vector_roundtrip():
 
 def test_unknown_flow_method(small_dem):
     with pytest.raises(ValueError):
-        wb_tools.wbDEMpreprocess(small_dem, flow_method='nope')
+        wbw.wbDEMpreprocess(small_dem, flow_method='nope')
 
 
 # ------------------------------- Hydrology ---------------------------------- #
 @pytest.fixture(scope='module')
 def small_preprocessed(small_dem):
-    return wb_tools.wbDEMpreprocess(small_dem, return_streams=True)
+    return wbw.wbDEMpreprocess(small_dem, return_streams=True)
 
 
 def test_preprocess_outputs(small_dem, small_preprocessed):
@@ -132,7 +132,7 @@ def test_watershed_from_outlet():
     wshed = build_basin('small')
     outlet = Point(wshed.geoparams.loc['outlet_x'].item(),
                    wshed.geoparams.loc['outlet_y'].item())
-    mask = wb_tools.wbDEMwatershed(wshed.dem.elevation, outlet)
+    mask = wbw.wbDEMwatershed(wshed.dem.elevation, outlet)
     cell = abs(np.prod(wshed.dem.elevation.rio.resolution()))
     area = float(mask.sum()) * cell / 1e6
     assert area == pytest.approx(wshed.geoparams.loc['area'].item(), rel=0.1)

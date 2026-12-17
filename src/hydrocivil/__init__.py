@@ -18,21 +18,23 @@ from typing import Any, List
 # "import hydrocivil" is fast and heavy dependencies (rioxarray, scipy,
 # networkx, matplotlib, whitebox_workflows) load only when needed.
 _SUBMODULES = {
-    # Core functionality
-    'channels', 'geomorphology', 'surface', 'unithydrographs', 'rain',
-    'watersheds', 'reservoirs', 'wb_tools',
+    # Model components
+    'basin', 'landcover', 'geomorphology', 'meteo', 'loss', 'transform',
+    'routing', 'gis',
     # Utilities
-    'misc', 'web', 'resources', 'global_vars', 'graphical',
+    'data', 'utils', 'web', 'global_vars', 'graphical',
 }
 
 _CLASSES = {
-    'Terrain': 'watersheds',
-    'RiverBasin': 'watersheds',
-    'RainStorm': 'rain',
-    'Reservoir': 'reservoirs',
-    'RiverReach': 'channels',
-    'LumpedUnitHydrograph': 'unithydrographs',
-    'LandSurface': 'surface',
+    'Terrain': 'basin',
+    'RiverBasin': 'basin',
+    'LandSurface': 'landcover',
+    'IDF': 'meteo.idf',
+    'RainStorm': 'meteo.storm',
+    'InfiltrationModel': 'loss.model',
+    'LumpedUnitHydrograph': 'transform.unithydrograph',
+    'Reservoir': 'routing.reservoir',
+    'RiverReach': 'routing.reach',
 }
 
 
@@ -61,6 +63,8 @@ __license__ = "MIT"
 __all__: List[str] = [
     'Terrain',
     'LandSurface',
+    'IDF',
+    'InfiltrationModel',
     'RiverBasin',
     'LumpedUnitHydrograph',
     'RainStorm',

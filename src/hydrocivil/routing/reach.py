@@ -15,7 +15,7 @@ from typing import Union, Type, Tuple
 from numpy.typing import ArrayLike
 from scipy.interpolate import interp1d
 from scipy.integrate import odeint
-from .global_vars import GRAVITY
+from ..global_vars import GRAVITY
 
 
 class RiverReach:

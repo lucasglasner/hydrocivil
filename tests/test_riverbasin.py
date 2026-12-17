@@ -118,7 +118,7 @@ def test_equivalent_curvenumber(basin):
 
 
 def test_lulc_counts_fractions_sum_one(basin):
-    from hydrocivil.misc import raster_counts
+    from hydrocivil.gis.raster import raster_counts
     counts = raster_counts(basin.lulc.cn)
     assert counts['fraction'].sum() == pytest.approx(1)
     assert list(counts.columns) == ['class', 'fraction']

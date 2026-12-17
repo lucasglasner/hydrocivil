@@ -23,7 +23,7 @@ def load_swampy_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
         (tuple): (basin polygon, river network segments, dem, curve_number)
     """
     root_folder = os.path.dirname(os.path.abspath(__file__))
-    data_folder = os.path.join(root_folder, 'resources', 'RioGomez')
+    data_folder = os.path.join(root_folder, 'RioGomez')
     basin_path = os.path.join(data_folder, 'Cuenca_RioGomez_v0.shp')
     rivers_path = os.path.join(data_folder, 'rnetwork_RioGomez_v0.shp')
     dem_path = os.path.join(data_folder, 'DEM_ALOSPALSAR_RioGomez_v0.tif')
@@ -46,7 +46,7 @@ def load_steep_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
         (tuple): (basin polygon, river network segments, dem, curve_number)
     """
     root_folder = os.path.dirname(os.path.abspath(__file__))
-    data_folder = os.path.join(root_folder, 'resources', 'CNT2420_2')
+    data_folder = os.path.join(root_folder, 'CNT2420_2')
     basin_path = os.path.join(data_folder, 'CN-T-2420_2.shp')
     rivers_path = os.path.join(data_folder, 'rnetwork.shp')
     dem_path = os.path.join(data_folder, 'dem.tif')
@@ -69,7 +69,7 @@ def load_urban_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
         (tuple): (basin polygon, river network segments, dem, curve_number)
     """
     root_folder = os.path.dirname(os.path.abspath(__file__))
-    data_folder = os.path.join(root_folder, 'resources', 'EsteroVDM')
+    data_folder = os.path.join(root_folder, 'EsteroVDM')
     basin_path = os.path.join(data_folder, 'EsteroVDM.gpkg')
     rivers_path = os.path.join(data_folder, 'rnetwork.gpkg')
     dem_path = os.path.join(data_folder, 'dem.tif')
@@ -92,7 +92,7 @@ def load_small_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
         (tuple): (basin polygon, river network segments, dem, curve_number)
     """
     root_folder = os.path.dirname(os.path.abspath(__file__))
-    data_folder = os.path.join(root_folder, 'resources', 'R5A5P85_493')
+    data_folder = os.path.join(root_folder, 'R5A5P85_493')
     basin_path = os.path.join(data_folder, 'basin.shp')
     rivers_path = os.path.join(data_folder, 'rnetwork.shp')
     dem_path = os.path.join(data_folder, 'dem.tif')

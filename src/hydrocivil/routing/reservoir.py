@@ -13,7 +13,7 @@ import numpy as np
 from typing import Type, Tuple
 from scipy.interpolate import interp1d
 from scipy.integrate import odeint
-from .global_vars import GRAVITY
+from ..global_vars import GRAVITY
 
 
 # class Spillway(object):

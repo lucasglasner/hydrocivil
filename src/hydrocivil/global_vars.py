@@ -14,7 +14,7 @@ import pandas as pd
 
 # ----------------------------------- PATHS ---------------------------------- #
 ROOT_FOLDER = os.path.dirname(os.path.abspath(__file__))
-DATA_FOLDER = os.path.join(ROOT_FOLDER, 'resources')
+DATA_FOLDER = os.path.join(ROOT_FOLDER, 'data')
 SHYETO_PATH = os.path.join(DATA_FOLDER, 'synthetic_storms.csv')
 AB_ZONEPATH = os.path.join(DATA_FOLDER, 'vector', 'ZONAS_LINSLEYCHILE.shp')
 CHILE_GRAYZONEPATH = os.path.join(DATA_FOLDER, 'vector', 'ZONAS_GRAYCHILE.shp')

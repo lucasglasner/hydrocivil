@@ -7,7 +7,7 @@
  Dependencies:
 '''
 
-from .misc import minradius_from_centroid
+from .gis.vector import minradius_from_centroid
 
 # ---------------------------------------------------------------------------- #
 

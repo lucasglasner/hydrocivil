@@ -19,7 +19,7 @@ warnings.filterwarnings('ignore')
 
 from helpers import DATA_DIR, EXAMPLE_KINDS, lapack_works  # noqa: E402
 from hydrocivil import RiverBasin  # noqa: E402
-from hydrocivil.resources import load_example_data  # noqa: E402
+from hydrocivil.data import load_example_data  # noqa: E402
 
 UH_METHODS = {'SCS': {}, 'Clark': {'X': 0.5}, 'Linsley': {'DGAChileParams': True},
               'Gray': {'DGAChileParams': True}}

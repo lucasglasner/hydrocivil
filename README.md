@@ -34,7 +34,7 @@ conda env update --file hydrocivil.yml --prune
 
 ```python
 from hydrocivil import RainStorm, RiverBasin
-from hydrocivil.resources import load_example_data
+from hydrocivil.data import load_example_data
 import matplotlib.pyplot as plt
 ```
 
