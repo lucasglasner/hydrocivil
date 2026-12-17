@@ -28,14 +28,25 @@ def _baseline(name: str, index_col=0) -> pd.DataFrame:
     return pd.read_csv(path, index_col=index_col)
 
 
-def _assert_params_equal(result: pd.Series, expected: pd.Series):
-    expected = expected.dropna()
+def _assert_params_equal(result: pd.Series, expected: pd.Series,
+                         loose: tuple = (), loose_rtol: float = 0.02):
+    expected = expected.dropna().astype(float)
     missing = set(expected.index) - set(result.index)
     assert not missing, f'missing parameters: {missing}'
     result = result[expected.index].astype(float)
-    np.testing.assert_allclose(result, expected.astype(float), rtol=1e-6,
-                               err_msg=str(pd.concat([result, expected],
-                                                     axis=1)))
+    msg = str(pd.concat([result, expected], axis=1))
+    strict = [k for k in expected.index if k not in loose]
+    np.testing.assert_allclose(result[strict], expected[strict], rtol=1e-6,
+                               err_msg=msg)
+    for k in loose:
+        np.testing.assert_allclose(result[k], expected[k], rtol=loose_rtol,
+                                   err_msg=f'{k}\n{msg}')
+
+
+# The simplified perimeter of a pixel-staircase boundary (basins clipped to a
+# snow limit) depends on the vertex order GEOS returns from the overlay: it
+# changes by ~1% between GEOS versions, so it is compared loosely.
+PIXEL_BOUNDARY_PARAMS = ('perimeter', 'gravelius_compactness')
 
 
 def test_geoparams_regression(basin):
@@ -47,7 +58,8 @@ def test_snowlimit_regression(basin):
     expected = _baseline('baseline_snowlimit_hmean.csv')[basin.fid]
     snowy = basin.copy()
     snowy.update_snowlimit(basin.get_parameter('hmean'))
-    _assert_params_equal(snowy.parameters(), expected)
+    _assert_params_equal(snowy.parameters(), expected,
+                         loose=PIXEL_BOUNDARY_PARAMS)
     assert expected['area'] < basin.get_parameter('area')
 
 
