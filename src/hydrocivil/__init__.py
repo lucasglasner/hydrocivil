@@ -55,7 +55,7 @@ def __dir__() -> List[str]:
     return sorted(list(globals()) + list(_SUBMODULES) + list(_CLASSES))
 
 
-__version__ = "1.2.0"
+__version__ = "2.0.0"
 __author__ = "Lucas Glasner"
 __email__ = "lgvivanco96@gmail.com"
 __license__ = "MIT"
