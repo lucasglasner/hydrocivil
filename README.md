@@ -91,3 +91,53 @@ results.q.plot()
     <Axes: >
 
 ![png](image/example_hydrograph.png)
+
+## Command line interface
+
+The same workflow is available from the terminal (`hydrocivil` or
+`python -m hydrocivil`):
+
+```bash
+# Geomorphological parameters of every polygon in a layer
+hydrocivil params --basin basins.gpkg --id-field name --dem dem.tif --lulc cn.tif --rivers rivers.gpkg -o params.csv
+
+# Design storm hyetograph(s)
+hydrocivil storm --type SCS_II24 --timestep 0.5 --rain24 80 100 --duration 24 -o storm.csv
+
+# Basin model described in a TOML file
+hydrocivil run model.toml -o results.nc
+```
+
+A model file describes the basins, the storm and the methods:
+
+```toml
+[basins]
+file = "basins.gpkg"        # one or many polygons
+id_field = "name"
+dem = "dem.tif"
+lulc = "cn.tif"             # curve number for normal conditions (AMC II)
+rivers = "rivers.gpkg"      # or preprocess_rivers = true
+
+[storm]
+type = "SCS_II24"
+timestep = 0.5
+rain24 = [80, 100]          # lists add a dimension to the results
+duration = 24
+
+[loss]
+method = "SCS"
+amc = "III"
+
+[transform]
+method = "Clark"
+X = 0.5
+
+[baseflow]                  # optional
+method = "Constant"
+q = 1.0
+
+[output]
+path = "results.nc"         # .nc (all variables) or .csv (streamflow)
+```
+
+`run` prints the peak flow and its time for every basin and storm.

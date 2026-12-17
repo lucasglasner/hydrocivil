@@ -22,7 +22,7 @@ _SUBMODULES = {
     'basin', 'landcover', 'geomorphology', 'meteo', 'loss', 'transform',
     'baseflow', 'routing', 'gis',
     # Utilities
-    'data', 'utils', 'web', 'global_vars', 'graphical',
+    'data', 'io', 'cli', 'utils', 'web', 'global_vars', 'graphical',
 }
 
 _CLASSES = {

@@ -30,6 +30,9 @@ dependencies = [
 ]
 
 
+[project.scripts]
+hydrocivil = "hydrocivil.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/lucasglasner/hydrocivil"
 Issues = "https://github.com/lucasglasner/hydrocivil/issues"
