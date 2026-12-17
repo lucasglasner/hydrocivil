@@ -9,10 +9,11 @@
 
 import os
 import geopandas as gpd
-import rioxarray as rxr
 import xarray as xr
 
 from typing import Tuple
+
+from ..gis.raster import read_raster
 
 
 def load_swampy_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
@@ -31,8 +32,8 @@ def load_swampy_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
 
     basin = gpd.read_file(basin_path)
     rivers = gpd.read_file(rivers_path)
-    dem = rxr.open_rasterio(dem_path, masked=True).squeeze()
-    cn = rxr.open_rasterio(cn_path, masked=True).squeeze()
+    dem = read_raster(dem_path)
+    cn = read_raster(cn_path)
     dem.name = 'elevation'
     cn.name = 'cn'
     return (basin, rivers, dem, cn)
@@ -54,8 +55,8 @@ def load_steep_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
 
     basin = gpd.read_file(basin_path)
     rivers = gpd.read_file(rivers_path)
-    dem = rxr.open_rasterio(dem_path, masked=True).squeeze()
-    cn = rxr.open_rasterio(cn_path, masked=True).squeeze()
+    dem = read_raster(dem_path)
+    cn = read_raster(cn_path)
     dem.name = 'elevation'
     cn.name = 'cn'
     return (basin, rivers, dem, cn)
@@ -77,8 +78,8 @@ def load_urban_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
 
     basin = gpd.read_file(basin_path)
     rivers = gpd.read_file(rivers_path)
-    dem = rxr.open_rasterio(dem_path, masked=True).squeeze()
-    cn = rxr.open_rasterio(cn_path, masked=True).squeeze()
+    dem = read_raster(dem_path)
+    cn = read_raster(cn_path)
     dem.name = 'elevation'
     cn.name = 'cn'
     return (basin, rivers, dem, cn)
@@ -100,8 +101,8 @@ def load_small_data() -> Tuple[gpd.GeoDataFrame, gpd.GeoDataFrame,
 
     basin = gpd.read_file(basin_path)
     rivers = gpd.read_file(rivers_path)
-    dem = rxr.open_rasterio(dem_path, masked=True).squeeze()
-    cn = rxr.open_rasterio(cn_path, masked=True).squeeze()
+    dem = read_raster(dem_path)
+    cn = read_raster(cn_path)
     dem.name = 'elevation'
     cn.name = 'cn'
     return (basin, rivers, dem, cn)

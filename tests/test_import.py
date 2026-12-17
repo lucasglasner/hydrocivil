@@ -36,3 +36,28 @@ def test_public_api_available():
     import hydrocivil
     for name in hydrocivil.__all__:
         assert getattr(hydrocivil, name) is not None
+
+
+def test_rasters_are_closed_after_reading(tmp_path):
+    # Rasters left open by rioxarray are closed during interpreter shutdown,
+    # which prints an empty "Error in sys.excepthook" message and keeps the
+    # files locked on Windows. hydrocivil must read them eagerly.
+    import shutil
+    src = Path(SRC) / 'hydrocivil' / 'data' / 'R5A5P85_493' / 'dem.tif'
+    copy = tmp_path / 'dem.tif'
+    shutil.copy(src, copy)
+    code = ('import os\n'
+            'from hydrocivil.data import load_example_data\n'
+            'from hydrocivil.gis.raster import read_raster\n'
+            'load_example_data("small")\n'
+            f'da = read_raster({str(copy)!r})\n'
+            f'os.remove({str(copy)!r})\n'
+            'print(float(da.max()))\n')
+    env = dict(os.environ)
+    env['PYTHONPATH'] = os.pathsep.join(
+        filter(None, [SRC, env.get('PYTHONPATH')]))
+    proc = subprocess.run([sys.executable, '-W', 'ignore', '-c', code],
+                          capture_output=True, text=True, env=env)
+    assert proc.returncode == 0, proc.stderr
+    assert 'excepthook' not in proc.stderr
+    assert not copy.exists()

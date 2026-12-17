@@ -20,6 +20,37 @@ else:
     gdal.DontUseExceptions()
 
 
+
+def read_raster(path: str, name: str = None, drop_band: bool = False,
+                **kwargs: Any) -> xr.DataArray:
+    """
+    Read a single band raster into memory and close the file.
+
+    Rasters opened lazily with rioxarray stay open (and locked on Windows)
+    until they are garbage collected; files still open when Python exits are
+    closed during interpreter shutdown, which prints an empty
+    "Error in sys.excepthook" message. Reading eagerly avoids both.
+
+    Args:
+        path (str): Raster file path.
+        name (str, optional): Name of the output DataArray.
+        drop_band (bool, optional): Drop the scalar 'band' coordinate.
+            Defaults to False.
+        **kwargs: Extra arguments for rioxarray.open_rasterio (masked=True
+            by default).
+
+    Returns:
+        xr.DataArray: 2D raster (NaN where nodata when masked).
+    """
+    import rioxarray
+    kwargs.setdefault('masked', True)
+    with rioxarray.open_rasterio(path, **kwargs) as src:
+        da = src.squeeze(drop=drop_band).load()
+    if name is not None:
+        da.name = name
+    return da
+
+
 def process_gdaldem(dem: xr.DataArray, varname: str, **kwargs: Any
                     ) -> xr.DataArray:
     """

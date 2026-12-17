@@ -11,8 +11,8 @@ import xarray as xr
 
 
 def _read_raster(path: str, name: str) -> xr.DataArray:
-    import rioxarray
-    da = rioxarray.open_rasterio(path, masked=True).squeeze(drop=True)
+    from .gis.raster import read_raster
+    da = read_raster(path, drop_band=True)
     if da.ndim != 2:
         raise ValueError(f'{path}: expected a single band raster')
     da.name = name
