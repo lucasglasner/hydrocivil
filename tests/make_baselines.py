@@ -43,11 +43,11 @@ def main():
     geoparams, snow, uh = {}, {}, {}
     for kind in EXAMPLE_KINDS:
         wshed = build_basin(kind)
-        geoparams[kind] = wshed.geoparams[kind]
+        geoparams[kind] = wshed.parameters()
 
         snowy = wshed.copy()
-        snowy.update_snowlimit(wshed.geoparams.loc['hmean', kind])
-        snow[kind] = snowy.geoparams[kind]
+        snowy.update_snowlimit(wshed.get_parameter('hmean'))
+        snow[kind] = snowy.parameters()
 
         if lapack_works():
             for method, make in UH_METHODS.items():

@@ -40,15 +40,15 @@ def _assert_params_equal(result: pd.Series, expected: pd.Series):
 
 def test_geoparams_regression(basin):
     expected = _baseline('baseline_geoparams.csv')[basin.fid]
-    _assert_params_equal(basin.geoparams[basin.fid], expected)
+    _assert_params_equal(basin.parameters(), expected)
 
 
 def test_snowlimit_regression(basin):
     expected = _baseline('baseline_snowlimit_hmean.csv')[basin.fid]
     snowy = basin.copy()
-    snowy.update_snowlimit(basin.geoparams.loc['hmean', basin.fid])
-    _assert_params_equal(snowy.geoparams[basin.fid], expected)
-    assert expected['area'] < basin.geoparams.loc['area', basin.fid]
+    snowy.update_snowlimit(basin.get_parameter('hmean'))
+    _assert_params_equal(snowy.parameters(), expected)
+    assert expected['area'] < basin.get_parameter('area')
 
 
 @pytest.mark.needs_lapack
@@ -66,26 +66,26 @@ def test_unithydrograph_regression(basin, method):
     # a unit hydrograph must hold 1 mm of runoff over the basin area
     uh = uh.unithydro
     volume = np.trapezoid(uh.values, uh.index.values * 3600)
-    area = basin.geoparams.loc['area', basin.fid]
+    area = basin.get_parameter('area')
     assert volume / area / 1e3 == pytest.approx(1, rel=1e-3)
 
 
 def test_compute_params_accepts_geography_kwargs(basin):
     wshed = basin.copy()
     wshed.compute_params(geography_kwargs={'perimeter_resolution': 1})
-    assert (wshed.geoparams.loc['perimeter', basin.fid]
-            >= basin.geoparams.loc['perimeter', basin.fid])
+    assert (wshed.get_parameter('perimeter')
+            >= basin.get_parameter('perimeter'))
 
 
 def test_curve_number_conditions(basin):
     # cn is the input map (AMC II); cn1 / cn3 are corrected cell by cell
-    params = basin.geoparams[basin.fid]
+    params = basin.parameters()
     assert params['cn1'] < params['cn'] < params['cn3']
     assert 'cn2' not in params.index
     wshed = basin.copy()
     wshed.compute_params()  # processing again changes nothing
-    assert wshed.geoparams.loc['cn', basin.fid] == pytest.approx(params['cn'])
-    assert wshed.geoparams.loc['cn3', basin.fid] == \
+    assert wshed.get_parameter('cn') == pytest.approx(params['cn'])
+    assert wshed.get_parameter('cn3') == \
         pytest.approx(params['cn3'])
 
 
@@ -181,3 +181,29 @@ def test_lulc_counts_fractions_sum_one(basin):
     counts = raster_counts(basin.lulc.cn)
     assert counts['fraction'].sum() == pytest.approx(1)
     assert list(counts.columns) == ['class', 'fraction']
+
+
+def test_geoparams_dataset(basin):
+    from hydrocivil.basin import concat_params
+    ds = basin.geoparams
+    assert list(ds.basin.values) == [basin.fid]
+    assert ds['area'].attrs['units'] == 'km2'
+    assert ds['mriverlen'].dims == ('basin',)
+    table = basin.params_table()
+    assert table.loc['area', 'units'] == 'km2'
+    assert table.loc['area', basin.fid] == basin.get_parameter('area')
+    other = basin.copy()
+    other.fid = 'other'
+    other.geoparams = other.geoparams.assign_coords(basin=['other'])
+    both = concat_params([basin, other])
+    assert list(both.basin.values) == [basin.fid, 'other']
+    np.testing.assert_allclose(both['area'], basin.get_parameter('area'))
+
+
+def test_set_parameter(basin):
+    wshed = basin.copy()
+    wshed.set_parameter('tc', 3.5, units='hr')
+    assert wshed.get_parameter('tc') == 3.5
+    assert wshed.geoparams['tc'].attrs['units'] == 'hr'
+    with pytest.raises(KeyError):
+        wshed.get_parameter('nope')

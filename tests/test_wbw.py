@@ -130,12 +130,12 @@ def test_streams_are_digitized_downstream(small_dem, small_preprocessed):
 def test_watershed_from_outlet():
     from make_baselines import build_basin
     wshed = build_basin('small')
-    outlet = Point(wshed.geoparams.loc['outlet_x'].item(),
-                   wshed.geoparams.loc['outlet_y'].item())
+    outlet = Point(wshed.get_parameter('outlet_x'),
+                   wshed.get_parameter('outlet_y'))
     mask = wbw.wbDEMwatershed(wshed.dem.elevation, outlet)
     cell = abs(np.prod(wshed.dem.elevation.rio.resolution()))
     area = float(mask.sum()) * cell / 1e6
-    assert area == pytest.approx(wshed.geoparams.loc['area'].item(), rel=0.1)
+    assert area == pytest.approx(wshed.get_parameter('area'), rel=0.1)
 
 
 # ------------------------------- RiverBasin --------------------------------- #
@@ -144,7 +144,7 @@ def test_watershed_from_outlet():
 def test_riverbasin_main_river(kind):
     from make_baselines import build_basin
     given = build_basin(kind)
-    expected = given.geoparams.loc['mriverlen'].item()
+    expected = given.get_parameter('mriverlen')
 
     # main river of the given network does not depend on digitizing direction
     flipped = build_basin(kind)
@@ -153,13 +153,13 @@ def test_riverbasin_main_river(kind):
     flipped.rivers.geometry = [shapely.reverse(g) if i % 2 else g
                                for i, g in enumerate(geoms)]
     flipped.compute_params()
-    assert flipped.geoparams.loc['mriverlen'].item() == \
+    assert flipped.get_parameter('mriverlen') == \
         pytest.approx(expected)
 
     # DEM derived network
     derived = build_basin(kind)
     derived.compute_params(preprocess_rivers=True)
-    mriverlen = derived.geoparams.loc['mriverlen'].item()
+    mriverlen = derived.get_parameter('mriverlen')
     assert 0 < mriverlen <= derived.rivers.length.sum() / 1e3
     assert {'facc', 'fdir', 'elevation_nodeps'} <= set(derived.dem.data_vars)
     # main river ends at the network outlet (largest flow accumulation)

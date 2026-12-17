@@ -31,6 +31,47 @@ from .global_vars import GDAL_EXCEPTIONS
 from .landcover import LandSurface
 from .graphical import add_colorbar, centergraph2polygon
 
+# Units and description of the basin parameters (geoparams variables)
+PARAMETER_INFO = {
+    'EPSG': ('-', 'EPSG code of the basin coordinate reference system'),
+    'area': ('km2', 'drainage area'),
+    'outlet_x': ('m', 'outlet x coordinate'),
+    'outlet_y': ('m', 'outlet y coordinate'),
+    'centroid_x': ('m', 'centroid x coordinate'),
+    'centroid_y': ('m', 'centroid y coordinate'),
+    'perimeter': ('km', 'basin perimeter'),
+    'gravelius_compactness': ('-', 'Gravelius compactness coefficient'),
+    'out2centroidlen': ('km', 'distance from the outlet to the centroid'),
+    'hmin': ('m', 'minimum elevation'),
+    'hmax': ('m', 'maximum elevation'),
+    'hmean': ('m', 'mean elevation'),
+    'deltaH': ('m', 'elevation range (hmax - hmin)'),
+    'deltaHm': ('m', 'mean elevation above the outlet (hmean - hmin)'),
+    'meanslope': ('m/m', 'mean terrain slope'),
+    'mriverlen': ('km', 'main river length'),
+    'mriverslope': ('m/m', 'main river mean slope'),
+    'drainage_density': ('km/km2', 'drainage density'),
+    'cn': ('-', 'mean curve number, normal moisture (AMC II)'),
+    'cn1': ('-', 'mean curve number, dry conditions (AMC I)'),
+    'cn3': ('-', 'mean curve number, wet conditions (AMC III)'),
+}
+
+
+def _empty_params(fid) -> xr.Dataset:
+    return xr.Dataset(coords={'basin': [fid]})
+
+
+def concat_params(basins: list) -> xr.Dataset:
+    """
+    Parameters of several basins in one xr.Dataset along 'basin'.
+
+    Args:
+        basins (list): RiverBasin objects with computed parameters.
+    """
+    return xr.concat([b.geoparams for b in basins], dim='basin',
+                     join='outer', combine_attrs='drop_conflicts')
+
+
 if GDAL_EXCEPTIONS:
     gdal.UseExceptions()
 else:
@@ -290,7 +331,7 @@ class RiverBasin(Terrain, LandSurface):
         self.dem_params = pd.DataFrame([], index=[self.fid])
         self.lulc_params = pd.DataFrame([], index=[self.fid])
         self.flow_params = pd.DataFrame([], index=[self.fid])
-        self.geoparams = pd.DataFrame([], columns=[self.fid])
+        self.geoparams = _empty_params(self.fid)
 
         # Hydrological methods (see run)
         self._loss = None
@@ -344,17 +385,31 @@ class RiverBasin(Terrain, LandSurface):
         Raises:
             KeyError: If the parameter is not available.
         """
-        if name not in self.geoparams.index:
+        if name not in self.geoparams.data_vars:
             raise KeyError(f"Basin parameter '{name}' not available. Run "
                            'compute_params() or set it with set_parameter().')
-        value = self.geoparams.loc[name, self.fid]
+        value = self.geoparams[name].item()
         if pd.isna(value):
             raise KeyError(f"Basin parameter '{name}' is undefined (NaN)")
         return value
 
     def parameters(self) -> pd.Series:
-        """Basin parameters as a pandas Series."""
-        return self.geoparams[self.fid].copy()
+        """Basin parameters as a pandas Series (name -> value)."""
+        values = {k: self.geoparams[k].item()
+                  for k in self.geoparams.data_vars}
+        return pd.Series(values, name=self.fid, dtype=float)
+
+    def params_table(self) -> pd.DataFrame:
+        """
+        Basin parameters as a table with their units and description, e.g.
+        for reports or Excel files.
+        """
+        table = self.parameters().to_frame()
+        table['units'] = [self.geoparams[k].attrs.get('units', '')
+                          for k in table.index]
+        table['description'] = [self.geoparams[k].attrs.get('long_name', '')
+                                for k in table.index]
+        return table
 
     def copy(self) -> Type['RiverBasin']:
         """
@@ -387,21 +442,29 @@ class RiverBasin(Terrain, LandSurface):
                 nlulc.append(nvar)
         self.lulc = xr.merge(nlulc)
 
-    def set_parameter(self, index: str | list,
-                      data: Any | list) -> Type['RiverBasin']:
+    def set_parameter(self, index: str | list, data: Any | list,
+                      units: str = None) -> Type['RiverBasin']:
         """
-        Simple function to add or fix a parameter to the basin parameters table
+        Add or overwrite basin parameters (geoparams variables along the
+        'basin' dimension).
 
         Args:
-            index (str | list): parameter name/id or what to put in the table
-                index.
-            data (Any): data for the new parameter
+            index (str | list): parameter name(s).
+            data (Any | list): parameter value(s).
+            units (str, optional): Units of a new parameter. Known parameters
+                (PARAMETER_INFO) get their units and description
+                automatically.
         """
         if np.isscalar(index):
-            self.geoparams.loc[index, :] = data
-        else:
-            for i, v in zip(index, data):
-                self.geoparams.loc[i, :] = v
+            index, data = [index], [data]
+        for name, value in zip(index, data):
+            info = PARAMETER_INFO.get(name, (units or '', ''))
+            attrs = {'units': units or info[0]}
+            if info[1]:
+                attrs['long_name'] = info[1]
+            self.geoparams[name] = xr.DataArray([value], dims='basin',
+                                                attrs=attrs)
+        return self
 
     def _get_basinoutlet(self) -> Tuple[float, float]:
         """
@@ -469,7 +532,6 @@ class RiverBasin(Terrain, LandSurface):
             hillshade computation.
         """
         super()._process_terrain(**kwargs)
-        self.dem_params.name = self.fid
         self.set_parameter(self.dem_params.index.to_list(),
                            self.dem_params.to_list())
 
@@ -481,7 +543,6 @@ class RiverBasin(Terrain, LandSurface):
         """
         if self.lulc is not None:
             super()._process_lulc(**kwargs)
-            self.lulc_params.name = self.fid
             self.set_parameter(self.lulc_params.index.to_list(),
                                self.lulc_params.to_list())
 
@@ -521,8 +582,8 @@ class RiverBasin(Terrain, LandSurface):
                                     facc.shape)
             outlet = Point(facc.x.values[imax[1]], facc.y.values[imax[0]])
         else:
-            outlet = Point(self.geoparams.loc['outlet_x'].item(),
-                           self.geoparams.loc['outlet_y'].item())
+            outlet = Point(self.get_parameter('outlet_x'),
+                           self.get_parameter('outlet_y'))
         mainriver = get_main_river(self.rivers, outlet=outlet)
         self.main_river = mainriver
 
@@ -537,12 +598,11 @@ class RiverBasin(Terrain, LandSurface):
             mriverslope = np.nan
 
         cumlen = self.rivers.length.sum() / 1e3
-        area = self.geoparams.loc['area'].item()
-        self.flow_params = pd.Series([])
+        area = self.get_parameter('area')
+        self.flow_params = pd.Series([], dtype=float)
         self.flow_params['mriverslope'] = mriverslope
         self.flow_params['mriverlen'] = mriverlen
         self.flow_params['drainage_density'] = cumlen/area
-        self.flow_params.name = self.fid
         self.set_parameter(self.flow_params.index.to_list(),
                            self.flow_params.to_list())
 
@@ -576,8 +636,7 @@ class RiverBasin(Terrain, LandSurface):
             flow_kwargs (dict, optional): Additional arguments for the
                 main river finding routine. Defaults to {}.
         """
-        if self.geoparams.shape != (0, 1):
-            self.geoparams = pd.DataFrame([], columns=[self.fid])
+        self.geoparams = _empty_params(self.fid)
 
         # Geographical parameters
         self._process_geography(**geography_kwargs)
@@ -660,7 +719,7 @@ class RiverBasin(Terrain, LandSurface):
         max_elev = self.dem.elevation.max().item()
         if snowlimit < min_elev:
             warnings.warn(f"snowlimit: {snowlimit} below hmin: {min_elev}")
-            self.geoparams = self.geoparams*0
+            self.geoparams = xr.zeros_like(self.geoparams)
             self.mask_raster = xr.DataArray(np.full(self.mask_raster.shape,
                                                     False),
                                             dims=self.mask_raster.dims,
@@ -759,7 +818,7 @@ class RiverBasin(Terrain, LandSurface):
         Returns:
             tuple: (fig, ax, cbar) - Matplotlib figure, axis, and colorbar.
         """
-        if len(self.geoparams) == 0:
+        if 'area' not in self.geoparams.data_vars:
             raise RuntimeError('Geoparams are required for plotting. '
                                'Run compute_params() with a valid river network first or '
                                'provide river parameters manually in geoparams attribute.')
@@ -792,7 +851,7 @@ class RiverBasin(Terrain, LandSurface):
             self.rivers.plot(ax=ax, label='Rivers', zorder=2,
                              color='tab:red', alpha=0.5)
 
-        title = f'{self.fid} - A = {self.geoparams.loc["area"].item():.2f} km²'
+        title = f'{self.fid} - A = {self.get_parameter("area"):.2f} km²'
         ax.set_title(title, weight='bold')
         centergraph2polygon(self.basin, ax)
         ax.set_xticks([]), ax.set_yticks([])
