@@ -1,0 +1,72 @@
+name: tests
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create the conda environment (hydrocivil.yml)
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-file: hydrocivil.yml
+          cache-environment: true
+          cache-environment-key: env-${{ hashFiles('hydrocivil.yml') }}
+
+      - name: Install hydrocivil
+        run: python -m pip install --no-deps -e .
+
+      - name: Command line interface
+        run: hydrocivil --version
+
+      - name: Tests
+        run: python -m pytest
+
+  package:
+    name: build package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install build
+          python -m build
+      - name: Check package contents
+        run: |
+          python - <<'PY'
+          import glob, zipfile
+          wheel = glob.glob('dist/*.whl')[0]
+          names = zipfile.ZipFile(wheel).namelist()
+          required = ['hydrocivil/data/synthetic_storms.csv',
+                      'hydrocivil/data/vector/ZONAS_LINSLEYCHILE.shp',
+                      'hydrocivil/data/R5A5P85_493/dem.tif',
+                      'hydrocivil/cli.py']
+          missing = [r for r in required if r not in names]
+          assert not missing, f'missing in {wheel}: {missing}'
+          print(wheel, len(names), 'files: OK')
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
